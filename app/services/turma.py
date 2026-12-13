@@ -62,6 +62,13 @@ def obter_disciplinas_turma_para_usuario(
     return parsear_disciplinas_turma(getattr(turma, "disciplinas_json", None))
 
 
+def _disciplinas_obrigatorias(valor) -> list[str]:
+    disciplinas = _normalizar_disciplinas_lista(valor)
+    if not disciplinas:
+        raise HTTPException(status_code=422, detail="Selecione pelo menos uma matéria para a turma.")
+    return disciplinas
+
+
 def AdicionarTurma(sessao: Session, form: TurmaRequest, id_prof: int):
     try:
         usuario = sessao.get(Usuario, id_prof)
@@ -105,7 +112,7 @@ def AdicionarTurma(sessao: Session, form: TurmaRequest, id_prof: int):
                 },
             )
 
-        discs = _normalizar_disciplinas_lista(form.disciplinas)
+        discs = _disciplinas_obrigatorias(form.disciplinas)
         new = turmas(
             id_prof=id_prof,
             fk_Escola_id_escola=id_escola,
@@ -113,7 +120,7 @@ def AdicionarTurma(sessao: Session, form: TurmaRequest, id_prof: int):
             serie_ano=form.serie_ano.strip() if form.serie_ano else None,
             letra=form.letra.strip() if form.letra else None,
             horario=form.horario.strip() if form.horario else None,
-            disciplinas_json=json.dumps(discs, ensure_ascii=False) if discs else None,
+            disciplinas_json=json.dumps(discs, ensure_ascii=False),
         )
         sessao.add(new)
         sessao.commit()
@@ -183,8 +190,8 @@ def EditarTurma(sessao: Session, id_turma: int, form: TurmaRequest, id_prof: int
         if form.horario is not None:
             turma.horario = form.horario.strip() or None
         if form.disciplinas is not None:
-            discs = _normalizar_disciplinas_lista(form.disciplinas)
-            turma.disciplinas_json = json.dumps(discs, ensure_ascii=False) if discs else None
+            discs = _disciplinas_obrigatorias(form.disciplinas)
+            turma.disciplinas_json = json.dumps(discs, ensure_ascii=False)
         sessao.commit()
         sessao.refresh(turma)
         return {

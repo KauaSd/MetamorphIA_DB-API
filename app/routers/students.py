@@ -6,6 +6,7 @@ from typing import Any, List, Literal, Optional
 import uuid
 
 from database import (
+    Acompanhamento,
     AlunoMemoriaVetorial,
     ArquivoAnexo,
     Session,
@@ -82,7 +83,7 @@ def _validar_acesso_escola_aluno(
     professor_logado: professores,
     aluno_obj: alunos,
     exigir_pode_chat: bool = False,
-) -> None:
+) -> bool:
     if exigir_pode_chat and getattr(professor_logado, "tipo_usuario", "normal") == "adm_institucional":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -90,7 +91,7 @@ def _validar_acesso_escola_aluno(
         )
     turma = sessao.get(Turma, aluno_obj.fk_Turma_id_turma) if aluno_obj.fk_Turma_id_turma else None
     if professor_logado.tipo_usuario == "adm_sistema":
-        return
+        return True
     if turma:
         ctx = obter_contexto_escola(sessao, professor_logado.id_prof, turma.fk_Escola_id_escola)
         if exigir_pode_chat and not ctx.get("pode_chat", False):
@@ -98,11 +99,13 @@ def _validar_acesso_escola_aluno(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Este perfil está configurado sem permissão de chat/elaboração pedagógica nesta escola.",
             )
+        return bool(ctx.get('pode_chat', False)) and professor_logado.tipo_usuario != 'adm_institucional'
     elif aluno_obj.id_prof != professor_logado.id_prof:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Você não tem permissão para acessar este aluno.",
         )
+    return professor_logado.tipo_usuario != 'adm_institucional'
 
 
 @Student_router.delete("/DeletaAluno/{id_aluno}")
@@ -432,28 +435,17 @@ def ListarConversasAlunoDB(
     if not incluir_metricas:
         return lista_convs
 
-    msgs_ia = (
-        sessao.execute(
-            select(mensagens).where(
-                mensagens.id_aluno == id_aluno,
-                mensagens.role == "assistant",
-            )
-        )
-        .scalars()
-        .all()
-    )
-    adaptadas = sum(
-        1
-        for m in msgs_ia
-        if m.anexo_mensagem
-        or any(k in (m.conteudo or "").lower() for k in ("adapta", "estratégia", "recurso", "visual"))
-    )
-    engajamento = min(95, max(50, 60 + len(msgs_ia) * 3)) if msgs_ia else (65 if pei_esta_valido(aluno) else 50)
+    from sqlalchemy import func
+    total, adaptadas = sessao.execute(
+        select(func.count(), func.count().filter(
+            mensagens.anexo_mensagem.ilike("%Atividade_Adaptada%")
+        )).where(mensagens.id_aluno == id_aluno, mensagens.role == "assistant")
+    ).one()
     return {
         "conversas": lista_convs,
         "atividades_adaptadas": adaptadas,
-        "engajamento_percent": engajamento,
-        "total_respostas_ia": len(msgs_ia),
+        "engajamento_percent": None,
+        "total_respostas_ia": total,
     }
 
 
@@ -1140,13 +1132,14 @@ def BuscarVetoresAluno(
 @Student_router.get("/{id_aluno}")
 def ObterAlunoPorId(
     id_aluno: int,
+    pedagogico: bool = False,
     sessao: Session = Depends(pegar_bd),
     professor_logado: professores = Depends(pegar_professor_logado),
 ):
     aluno = sessao.get(alunos, id_aluno)
     if not aluno:
         raise HTTPException(status_code=404, detail="Aluno não encontrado")
-    _validar_acesso_escola_aluno(sessao, professor_logado, aluno, exigir_pode_chat=False)
+    pode_ver_perfil = _validar_acesso_escola_aluno(sessao, professor_logado, aluno, exigir_pode_chat=pedagogico)
     indicadores = None
     if getattr(aluno, "indicadores_desenvolvimento_json", None):
         try:
@@ -1167,7 +1160,7 @@ def ObterAlunoPorId(
         "nome_aluno": aluno.nome_aluno,
         "neurodiv_aluno": aluno.neurodiv_aluno,
         "desc_aluno": aluno.desc_aluno,
-        "perfil_ia": aluno.perfil_ia,
+        "perfil_ia": aluno.perfil_ia if pode_ver_perfil else None,
         "indicadores_desenvolvimento": indicadores,
         "metas_bimestre": metas,
         "peis_disciplinas": listar_status_pei_disciplinas(sessao, id_aluno),
@@ -1212,3 +1205,56 @@ def ListarAlunos(
     elif id_turma is not None:
         stmt = stmt.where(alunos.id_turma == id_turma)
     return sessao.execute(stmt).scalars().all()
+
+
+class RegistroBimestre(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    ano: int = Field(ge=2000, le=2100)
+    bimestre: int = Field(ge=1, le=4)
+    disciplina: str = Field(min_length=1, max_length=120)
+    observacao: str = Field(min_length=1, max_length=2000)
+    sugestao: str | None = Field(default=None, min_length=1, max_length=4000)
+
+
+class RegistroSalvo(RegistroBimestre):
+    criado_em: datetime
+
+
+def _docente_acompanhamento(
+    id_aluno: int,
+    sessao: Session = Depends(pegar_bd),
+    docente: professores = Depends(pegar_professor_logado),
+):
+    aluno = sessao.get(alunos, id_aluno)
+    if not aluno:
+        raise HTTPException(status_code=404, detail="Aluno não encontrado")
+    _validar_acesso_escola_aluno(sessao, docente, aluno, exigir_pode_chat=True)
+    return docente.id_prof
+
+
+@Student_router.get("/{id_aluno}/acompanhamento", response_model=list[RegistroSalvo])
+def listar_acompanhamento(
+    id_aluno: int,
+    docente_id: int = Depends(_docente_acompanhamento),
+    sessao: Session = Depends(pegar_bd),
+):
+    return sessao.scalars(
+        select(Acompanhamento).where(
+            Acompanhamento.aluno_id == id_aluno,
+            Acompanhamento.docente_id == docente_id,
+        ).order_by(Acompanhamento.ano.desc(), Acompanhamento.bimestre.desc(), Acompanhamento.id.desc())
+    ).all()
+
+
+@Student_router.post("/{id_aluno}/acompanhamento", response_model=RegistroSalvo, status_code=201)
+def salvar_acompanhamento(
+    id_aluno: int,
+    dados: RegistroBimestre,
+    docente_id: int = Depends(_docente_acompanhamento),
+    sessao: Session = Depends(pegar_bd),
+):
+    registro = Acompanhamento(aluno_id=id_aluno, docente_id=docente_id, **dados.model_dump())
+    sessao.add(registro)
+    sessao.commit()
+    sessao.refresh(registro)
+    return registro

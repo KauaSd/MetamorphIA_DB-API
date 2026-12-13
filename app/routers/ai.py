@@ -26,6 +26,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 import httpx
 from config.settings import settings
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from services.disciplinas import registrar_status_pei_disciplina
 from services.planos import obter_contexto_escola, validar_e_registrar_cota_ia
 from services.storage import (
@@ -376,10 +377,10 @@ async def chat_aluno_ia(
     if cid:
         try:
             conversa_existente = sessao.get(conversas, cid)
-            if conversa_existente and conversa_existente.id_prof != professor.id_prof:
+            if conversa_existente and (conversa_existente.id_prof != professor.id_prof or conversa_existente.id_aluno != id_aluno):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Esta conversa pertence a outro professor.",
+                    detail="Esta conversa não pertence ao professor e aluno selecionados.",
                 )
         except HTTPException:
             raise
@@ -394,9 +395,11 @@ async def chat_aluno_ia(
                 select(mensagens)
                 .where(
                     mensagens.id_conversa == cid,
+                    mensagens.id_aluno == id_aluno,
                     mensagens.id_prof == professor.id_prof,
                 )
-                .order_by(mensagens.data_mensagem.asc())
+                .order_by(mensagens.data_mensagem.desc(), mensagens.id_mensagem.desc())
+                .limit(6)
             )
             msgs_antigas = sessao.execute(stmt_hist).scalars().all()
             historico_conversa = [
@@ -405,13 +408,13 @@ async def chat_aluno_ia(
                     "conteudo": m.conteudo or "",
                     "data": m.data_mensagem.isoformat() if m.data_mensagem else "",
                 }
-                for m in msgs_antigas
+                for m in reversed(msgs_antigas)
             ]
-        stmt_total = select(mensagens).where(
+        stmt_total = select(func.count()).select_from(mensagens).where(
             mensagens.id_aluno == id_aluno,
             mensagens.role == "user",
         )
-        total_interacoes = len(sessao.execute(stmt_total).scalars().all()) + 1
+        total_interacoes = sessao.execute(stmt_total).scalar_one() + 1
     except Exception:
         sessao.rollback()
 
@@ -444,6 +447,9 @@ async def chat_aluno_ia(
         json_data=corpo,
     )
 
+    if resposta.get("descartar_entrada"):
+        return resposta
+
     try:
         perfil_atualizado = resposta.get("perfil_atualizado")
         indicadores = resposta.get("indicadores_desenvolvimento")
@@ -472,6 +478,8 @@ async def chat_aluno_ia(
                 )
                 sessao.add(conversa_obj)
                 sessao.flush()
+            elif conversa_obj.id_prof != professor.id_prof or conversa_obj.id_aluno != id_aluno:
+                raise HTTPException(status_code=403, detail="Conversa fora do contexto selecionado.")
             else:
                 conversa_obj.atualizado_em = datetime.now(timezone.utc)
 
@@ -564,8 +572,13 @@ async def chat_aluno_ia(
 
             sessao.commit()
     except Exception as exc:
-        print(f"[Aviso] Falha ao persistir no banco relacional: {exc}")
         sessao.rollback()
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Não foi possível salvar a conversa.",
+        ) from exc
 
     return resposta
 

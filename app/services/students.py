@@ -1,3 +1,5 @@
+from sqlalchemy import func
+
 from database import (
     Aluno as AlunoModel,
     IntegrityError,
@@ -91,10 +93,10 @@ def RecebeAluno(form: Aluno, sessao: Session, id_prof: int):
         ctx = _validar_acesso_gerenciamento_turma(sessao, id_prof, form.turma)
 
         alunos_na_turma = sessao.execute(
-            select(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma)
-        ).scalars().all()
+            select(func.count()).select_from(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma)
+        ).scalar_one()
         max_alunos = ctx["max_alunos"]
-        if max_alunos is not None and len(alunos_na_turma) >= max_alunos:
+        if max_alunos is not None and alunos_na_turma >= max_alunos:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -191,10 +193,10 @@ def EditaAluno(
     if form.turma != aluno.fk_Turma_id_turma:
         ctx_dest = _validar_acesso_gerenciamento_turma(sessao, id_prof, form.turma)
         alunos_na_turma_dest = sessao.execute(
-            select(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma)
-        ).scalars().all()
+            select(func.count()).select_from(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma)
+        ).scalar_one()
         max_alunos = ctx_dest["max_alunos"]
-        if max_alunos is not None and len(alunos_na_turma_dest) >= max_alunos:
+        if max_alunos is not None and alunos_na_turma_dest >= max_alunos:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={

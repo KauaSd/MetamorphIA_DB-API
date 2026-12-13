@@ -36,7 +36,7 @@ _engine_kwargs = (
         "pool_recycle": 1800,
     }
 )
-engine = create_engine(settings.BD_ACCESS, **_engine_kwargs)
+engine = create_engine(settings.BD_ACCESS, hide_parameters=True, **_engine_kwargs)
 
 base = declarative_base()
 
@@ -329,6 +329,19 @@ class ArquivoAnexo(base):
     criado_em = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class Acompanhamento(base):
+    __tablename__ = "acompanhamento_bimestral"
+    id = Column(Integer, primary_key=True)
+    aluno_id = Column(Integer, ForeignKey("aluno.id_aluno", ondelete="CASCADE"), index=True, nullable=False)
+    docente_id = Column(Integer, ForeignKey("usuario.id_usuario", ondelete="CASCADE"), nullable=False)
+    ano = Column(Integer, nullable=False)
+    bimestre = Column(Integer, nullable=False)
+    disciplina = Column(String(120), nullable=False)
+    observacao = Column(Text, nullable=False)
+    sugestao = Column(Text)
+    criado_em = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
 class PeiDisciplina(base):
     __tablename__ = "pei_disciplina"
     id_pei_disciplina = Column(Integer, primary_key=True, autoincrement=True)
@@ -552,6 +565,7 @@ def _inicializar_banco_com_fallback() -> None:
             sqlite_path = Path(__file__).resolve().parent / "metamorphia_local.db"
             engine = create_engine(
                 f"sqlite:///{sqlite_path}",
+                hide_parameters=True,
                 connect_args={"check_same_thread": False},
             )
             base.metadata.create_all(bind=engine)

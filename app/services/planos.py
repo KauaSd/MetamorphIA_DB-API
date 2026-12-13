@@ -1,7 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 import re
 import secrets
-import time
 from typing import Any, Optional
 
 from config.settings import settings
@@ -39,12 +38,12 @@ from services.users import (
     provisionar_estrutura_inicial_usuario,
 )
 
-_CACHE_CONTEXTO_ESCOLA: dict[tuple[int, int], tuple[float, dict[str, Any]]] = {}
-_CACHE_TTL_SEGUNDOS = 300.0
+_versao_cache = 0
 
 
 def invalidar_cache_permissoes() -> None:
-    _CACHE_CONTEXTO_ESCOLA.clear()
+    global _versao_cache
+    _versao_cache += 1
 
 
 def validar_documento_contrato(tipo_cont: str, documento: str) -> tuple[str, str]:
@@ -73,12 +72,11 @@ def obter_contexto_escola(
     sessao: Session, id_usuario: int, id_escola: int
 ) -> dict[str, Any]:
     """Resolve o plano ativo da escola, limites efetivos e o papel/permissões do usuário nela."""
-    chave = (id_usuario, id_escola)
-    agora = time.monotonic()
-    if chave in _CACHE_CONTEXTO_ESCOLA:
-        ts, dados_cache = _CACHE_CONTEXTO_ESCOLA[chave]
-        if agora - ts < _CACHE_TTL_SEGUNDOS:
-            return dados_cache
+    transacao = sessao.get_transaction()
+    contexto = sessao.info.get("contexto_escola")
+    chave = (id_usuario, id_escola, _versao_cache)
+    if contexto and transacao is not None and contexto[:2] == (transacao, chave):
+        return contexto[2]
 
     escola = sessao.get(Escola, id_escola)
     if not escola:
@@ -135,13 +133,16 @@ def obter_contexto_escola(
         papel = "adm_sistema"
     elif usuario.tipo_usuario == "prof_institucional":
         papel = "professor"
+    elif eh_dono_grupo:
+        # O dono do grupo é sempre administrador das escolas do próprio grupo.
+        # Isso evita que um vínculo legado/inconsistente com papel 'professor'
+        # remova as permissões de gestão do dono na escola.
+        papel = "adm"
     elif vinc_esc:
         papel = vinc_esc.papel
     elif nome_plano == "institucional_plus":
         if vinc_grupo:
             papel = vinc_grupo.papel
-        elif eh_dono_grupo:
-            papel = "adm"
 
     modo_usuario = getattr(usuario, "modo_ativo", "adm") or "adm"
     if (
@@ -207,7 +208,7 @@ def obter_contexto_escola(
         "max_usuarios": max_usuarios,
         "tipo_usuario": usuario.tipo_usuario,
     }
-    _CACHE_CONTEXTO_ESCOLA[chave] = (agora, resultado)
+    sessao.info["contexto_escola"] = (sessao.get_transaction(), chave, resultado)
     return resultado
 
 
