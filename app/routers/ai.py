@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal, Optional
 from urllib.parse import quote
 import uuid
 
+from services.selecao import exigir_ativo
 from database import (
     ArquivoAnexo,
     Session,
@@ -212,6 +213,8 @@ def _obter_e_validar_aluno_ia(
         ctx = obter_contexto_escola(
             sessao, professor.id_prof, turma_obj.fk_Escola_id_escola
         )
+        if exigir_pode_chat:
+            exigir_ativo(sessao, professor.id_prof, "alunos", id_aluno)
         if exigir_pode_chat and not ctx.get("pode_chat", False):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -1,3 +1,4 @@
+from services.selecao import exigir_ativo
 from database import Session, TurmaProfessor, User_esc, Usuario, pegar_bd, professores, select, turmas
 from dependencies import pegar_professor_logado
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -178,6 +179,7 @@ def vincular_professor_turma(
     if ctx["papel"] not in ("adm", "adm_sistema"):
         raise HTTPException(status_code=403, detail="Apenas o administrador da escola pode vincular professores à turma.")
 
+    exigir_ativo(sessao, professor_logado.id_prof, "turmas", id_turma)
     alvo = None
     if dados.id_usuario:
         alvo = sessao.get(Usuario, dados.id_usuario)

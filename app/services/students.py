@@ -1,3 +1,4 @@
+from services.selecao import exigir_escrita_institucional, exigir_ativo, bloqueados
 from sqlalchemy import func
 
 from database import (
@@ -58,6 +59,7 @@ def DeletaAluno(id_aluno: int, sessao: Session, id_prof: int):
         if not aluno:
             raise HTTPException(status_code=404, detail="aluno não encontrado")
         _validar_acesso_gerenciamento_turma(sessao, id_prof, aluno.fk_Turma_id_turma)
+        exigir_escrita_institucional(sessao, "alunos", id_aluno)
         sessao.execute(delete(AlunoMemoriaVetorial).where(AlunoMemoriaVetorial.id_aluno == id_aluno))
         sessao.execute(delete(ArquivoAnexo).where(ArquivoAnexo.id_aluno == id_aluno))
         sessao.execute(delete(PeiDisciplina).where(PeiDisciplina.id_aluno == id_aluno))
@@ -90,10 +92,12 @@ def RecebeAluno(form: Aluno, sessao: Session, id_prof: int):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Todo aluno deve estar vinculado a uma turma.",
             )
+        exigir_ativo(sessao, id_prof, "turmas", form.turma)
         ctx = _validar_acesso_gerenciamento_turma(sessao, id_prof, form.turma)
 
         alunos_na_turma = sessao.execute(
-            select(func.count()).select_from(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma)
+            select(func.count()).select_from(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma,
+                AlunoModel.id_aluno.notin_(bloqueados(sessao, id_prof, "alunos")))
         ).scalar_one()
         max_alunos = ctx["max_alunos"]
         if max_alunos is not None and alunos_na_turma >= max_alunos:
@@ -190,10 +194,13 @@ def EditaAluno(
         raise HTTPException(status_code=404, detail="Aluno não encontrado")
 
     _validar_acesso_gerenciamento_turma(sessao, id_prof, aluno.fk_Turma_id_turma)
+    exigir_ativo(sessao, id_prof, "alunos", aluno.id_aluno)
+    exigir_ativo(sessao, id_prof, "turmas", form.turma)
     if form.turma != aluno.fk_Turma_id_turma:
         ctx_dest = _validar_acesso_gerenciamento_turma(sessao, id_prof, form.turma)
         alunos_na_turma_dest = sessao.execute(
-            select(func.count()).select_from(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma)
+            select(func.count()).select_from(AlunoModel).where(AlunoModel.fk_Turma_id_turma == form.turma,
+                AlunoModel.id_aluno.notin_(bloqueados(sessao, id_prof, "alunos")))
         ).scalar_one()
         max_alunos = ctx_dest["max_alunos"]
         if max_alunos is not None and alunos_na_turma_dest >= max_alunos:

@@ -1,3 +1,6 @@
+from pydantic import BaseModel, StrictBool, Field
+from fastapi import Request
+from security import limiter
 from database import Session, Usuario, pegar_bd
 from dependencies import pegar_professor_logado
 from fastapi import APIRouter, Depends, Response, status
@@ -11,6 +14,7 @@ from schemas.schemas import (
     EditarEscolaRequest,
 )
 import services.planos as fn_planos
+from services import selecao
 from services.disciplinas import CATALOGO_DISCIPLINAS
 
 Planos_router = APIRouter(tags=["planos-escolas-grupos"])
@@ -286,3 +290,58 @@ def baixar_peis_aluno_escola(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{nome_zip}"'},
     )
+
+
+@Planos_router.post("/escolas/solicitacoes", status_code=202)
+def solicitar_acesso(
+    dados: AceitarConviteEscolaRequest,
+    sessao: Session = Depends(pegar_bd),
+    usuario: Usuario = Depends(pegar_professor_logado),
+):
+    return fn_planos.solicitar_acesso_escola(sessao, usuario, dados.codigo_convite)
+
+
+
+
+class DecisaoSolicitacao(BaseModel):
+    aprovar: StrictBool
+
+
+@Planos_router.post("/escolas/{id_escola}/solicitacoes/{id_pedido}")
+def decidir_solicitacao_escola(
+    id_escola: int, id_pedido: int, dados: DecisaoSolicitacao,
+    sessao: Session = Depends(pegar_bd),
+    usuario: Usuario = Depends(pegar_professor_logado),
+):
+    return fn_planos.decidir_solicitacao(sessao, usuario, id_escola, id_pedido, dados.aprovar)
+
+
+class PedidoComercial(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    email: str = Field(max_length=150, pattern=r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+
+
+@Planos_router.post("/escolas/contato-rede", status_code=201)
+@limiter.limit("3/minute")
+def enviar_contato_rede(request: Request, dados: PedidoComercial, sessao: Session = Depends(pegar_bd)):
+    return fn_planos.registrar_contato_rede(sessao, dados.email)
+
+
+@Planos_router.get("/escolas/{id_escola}/solicitacoes")
+def consultar_solicitacoes(
+    id_escola: int, busca: str = "", pagina: int = 1,
+    sessao: Session = Depends(pegar_bd),
+    usuario: Usuario = Depends(pegar_professor_logado),
+):
+    return fn_planos.listar_solicitacoes(sessao, usuario, id_escola, busca[:150], max(1, min(pagina, 100000)))
+
+
+@Planos_router.get("/planos/selecao")
+def estado_selecao(sessao: Session = Depends(pegar_bd), usuario: Usuario = Depends(pegar_professor_logado)):
+    return selecao.situacao(sessao, usuario.id_usuario)
+
+
+@Planos_router.put("/planos/selecao")
+def salvar_selecao(dados: selecao.Escolha, sessao: Session = Depends(pegar_bd),
+                   usuario: Usuario = Depends(pegar_professor_logado)):
+    return selecao.salvar(sessao, usuario.id_usuario, dados)

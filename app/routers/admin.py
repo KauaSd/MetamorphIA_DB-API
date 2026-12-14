@@ -1,6 +1,6 @@
 from database import Contrato, Escola, Plano, Session, Usuario, pegar_bd, select
 from dependencies import pegar_professor_logado
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import Response, UploadFile, APIRouter, Depends, HTTPException, Query, status
 from schemas.schemas import AtualizarPerfilUsuarioRequest
 from services.planos import invalidar_cache_permissoes
 
@@ -116,3 +116,28 @@ def listar_contratos_sistema(
         }
         for c in contratos
     ]
+
+
+@Admin_router.get("/contatos")
+def listar_contatos(
+    limite: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    sessao: Session = Depends(pegar_bd),
+    _adm: Usuario = Depends(_exigir_admin_sistema),
+):
+    from database import ContatoRede
+    return sessao.scalars(select(ContatoRede).order_by(ContatoRede.id.desc()).offset(offset).limit(limite)).all()
+
+
+@Admin_router.get("/modelo-professores")
+def modelo_professores(_adm: Usuario = Depends(_exigir_admin_sistema)):
+    from services.redes import modelo
+    return Response(modelo(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename=professores-rede.xlsx"})
+
+
+@Admin_router.post("/redes/{grupo_id}/importar")
+def importar_professores(grupo_id: int, arquivo: UploadFile, confirmar: bool = False,
+                         sessao: Session = Depends(pegar_bd), _adm: Usuario = Depends(_exigir_admin_sistema)):
+    from services.redes import importar
+    return importar(sessao, grupo_id, arquivo, confirmar)

@@ -12,3 +12,5 @@ slowapi
 SQLAlchemy
 twilio
 uvicorn[standard]
+openpyxl==3.1.5
+defusedxml==0.7.1

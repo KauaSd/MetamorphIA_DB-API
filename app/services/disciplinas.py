@@ -146,6 +146,11 @@ def obter_disciplinas_professor_para_aluno(
     if getattr(aluno, "fk_Turma_id_turma", None):
         turma = sessao.get(Turma, aluno.fk_Turma_id_turma)
         if turma:
+            from services.turma import obter_disciplinas_turma_para_usuario
+
+            disciplinas = obter_disciplinas_turma_para_usuario(sessao, turma, professor.id_usuario)
+            if disciplinas:
+                return disciplinas
             vinc = sessao.execute(
                 select(User_esc).where(
                     User_esc.fk_Usuario_id_usuario == professor.id_usuario,

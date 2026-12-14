@@ -5,6 +5,7 @@ import math
 from typing import Any, List, Literal, Optional
 import uuid
 
+from services.selecao import exigir_ativo
 from database import (
     Acompanhamento,
     AlunoMemoriaVetorial,
@@ -84,6 +85,8 @@ def _validar_acesso_escola_aluno(
     aluno_obj: alunos,
     exigir_pode_chat: bool = False,
 ) -> bool:
+    if exigir_pode_chat:
+        exigir_ativo(sessao, professor_logado.id_prof, "alunos", aluno_obj.id_aluno)
     if exigir_pode_chat and getattr(professor_logado, "tipo_usuario", "normal") == "adm_institucional":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

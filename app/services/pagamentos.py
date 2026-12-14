@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from config.settings import settings
 from database import (
+    Assinatura,
     Contrato,
     Nota_fiscal,
     Pgto,
@@ -118,6 +119,7 @@ def iniciar_checkout_plano(
     sessao: Session,
     usuario: Usuario,
     dados: CheckoutPlanoRequest,
+    recorrente: bool = False,
 ) -> dict[str, Any]:
     """Cria contrato pendente, registra pagamento e gera preferência Checkout Pro no Mercado Pago."""
     if usuario.tipo_usuario in ("adm_institucional", "prof_institucional"):
@@ -131,18 +133,23 @@ def iniciar_checkout_plano(
     if nome_plano not in PLANOS_PAGOS_PRECOS or nome_plano not in planos:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Plano inválido para pagamento. Escolha entre: pro, institucional, institucional_plus (institucional+).",
+            detail="Plano inválido para pagamento. Escolha Pro ou Institucional.",
         )
 
     tipo_cont, doc_limpo = validar_documento_contrato(dados.tipo_cont, dados.documento_cont)
-    if nome_plano == "institucional_plus" and not dados.email_institucional:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="O e-mail institucional é obrigatório para o plano Institucional+.",
-        )
+    if nome_plano == "institucional_plus":
+        raise HTTPException(403, "A contratação do Institucional+ é feita pela equipe MetamorphIA.")
 
+    if recorrente and (dados.meses != 1 or not usuario.email_usuario):
+        raise HTTPException(422, "A assinatura mensal exige uma conta com e-mail.")
+    escopo = (f"pro:{usuario.id_usuario}" if nome_plano == "pro" else
+              f"escola:{dados.id_escola}" if dados.id_escola else f"nova:{usuario.id_usuario}")
     preco_minimo = PLANOS_PAGOS_PRECOS[nome_plano]
-    valor_final = float(preco_minimo)
+    centavos = round(preco_minimo * 100)
+    if nome_plano == "institucional":
+        centavos += (dados.professores - 5) * 2900
+    percentual = {1: 100, 6: 90, 12: 80}[dados.meses]
+    valor_final = (centavos * dados.meses * percentual // 100) / 100
 
     _exigir_mp_access_token()
     usuario.cpf_cnpj = doc_limpo
@@ -180,6 +187,9 @@ def iniciar_checkout_plano(
                     detail="Uma ou mais escolas informadas não pertencem ao seu grupo.",
                 )
 
+    sessao.scalar(select(Usuario).where(Usuario.id_usuario == usuario.id_usuario).with_for_update())
+    if sessao.scalar(select(Assinatura).where(Assinatura.escopo == escopo)):
+        raise HTTPException(409, "Já existe uma assinatura ativa ou pendente. Consulte seus planos.")
     if nome_plano == "pro":
         contrato = Contrato(
             tipo_cont=tipo_cont,
@@ -197,7 +207,7 @@ def iniciar_checkout_plano(
             tipo_cont=tipo_cont,
             documento_cont=doc_limpo,
             email_institucional=dados.email_institucional,
-            max_qtd_user=5,
+            max_qtd_user=dados.professores,
             max_qtd_escolas=1,
             max_qtd_turmas=10,
             max_qtd_alunos=30,
@@ -205,20 +215,6 @@ def iniciar_checkout_plano(
             fk_Plano_id_plano=plano_obj.id_plano,
             status_contrato="pendente",
         )
-    else:  # institucional_plus
-        contrato = Contrato(
-            tipo_cont=tipo_cont,
-            documento_cont=doc_limpo,
-            email_institucional=dados.email_institucional,
-            max_qtd_user=50,
-            max_qtd_escolas=20,
-            max_qtd_turmas=20,
-            max_qtd_alunos=40,
-            valor_contrato=valor_final,
-            fk_Plano_id_plano=plano_obj.id_plano,
-            status_contrato="pendente",
-        )
-
     sessao.add(contrato)
     sessao.flush()
 
@@ -231,6 +227,7 @@ def iniciar_checkout_plano(
     )
 
     dados_ativacao = {
+        "meses": dados.meses,
         "email_institucional": dados.email_institucional,
         "nome_escola": dados.nome_escola,
         "id_escola": dados.id_escola,
@@ -258,7 +255,7 @@ def iniciar_checkout_plano(
             {
                 "id": nome_plano,
                 "title": f"Plano MetamorphIA {nome_plano.upper()}",
-                "description": f"Assinatura mensal do plano {nome_plano}",
+                "description": f"Pagamento único do plano {nome_plano} por {dados.meses} mês(es)",
                 "quantity": 1,
                 "currency_id": "BRL",
                 "unit_price": round(float(valor_final), 2),
@@ -293,9 +290,23 @@ def iniciar_checkout_plano(
         }
         preferencia_payload["auto_return"] = "approved"
 
+    caminho = "/checkout/preferences"
+    if recorrente:
+        if not settings.MP_SUCCESS_URL.startswith("https://"):
+            raise HTTPException(503, "O retorno da assinatura ainda não está configurado.")
+        caminho = "/preapproval"
+        preferencia_payload = {
+            "reason": f"MetamorphIA {nome_plano} mensal",
+            "external_reference": external_reference,
+            "payer_email": usuario.email_usuario,
+            "back_url": settings.MP_SUCCESS_URL,
+            "status": "pending",
+            "auto_recurring": {"frequency": 1, "frequency_type": "months",
+                               "transaction_amount": valor_final, "currency_id": "BRL"},
+        }
     try:
         resp = httpx.post(
-            f"{MP_API_BASE}/checkout/preferences",
+            MP_API_BASE + caminho,
             headers=_headers_mp(idempotency_key=f"checkout-pgto-{pgto.id_pgto}"),
             json=preferencia_payload,
             timeout=15.0,
@@ -310,6 +321,11 @@ def iniciar_checkout_plano(
             detail="Erro ao criar preferência de pagamento no provedor externo.",
         ) from exc
 
+    if recorrente:
+        if not mp_data.get("id") or not mp_data.get("init_point"):
+            raise HTTPException(502, "Assinatura sem link de autorização.")
+        sessao.add(Assinatura(id_mp=mp_data["id"], usuario_id=usuario.id_usuario,
+                              contrato_id=contrato.id_cont, escopo=escopo, link=mp_data["init_point"]))
     pgto.mp_preference_id = mp_data.get("id")
     sessao.commit()
 
@@ -319,6 +335,8 @@ def iniciar_checkout_plano(
         "id_contrato": contrato.id_cont,
         "plano": nome_plano,
         "valor": float(valor_final),
+        "professores": contrato.max_qtd_user,
+        "meses": dados.meses,
         "status": "pendente",
         "preference_id": pgto.mp_preference_id,
         "init_point": mp_data.get("init_point"),
@@ -373,9 +391,39 @@ def _rebaixar_tipo_usuario_se_sem_plano_superior(sessao: Session, usuario: Usuar
         usuario.tipo_usuario = "normal"
 
 
+def notificar_assinatura(sessao: Session, tipo: str, identificador: str):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,150}", identificador):
+        raise HTTPException(400, "Identificador inválido.")
+    cobranca = tipo == "subscription_authorized_payment"
+    recurso = "authorized_payments" if cobranca else "preapproval"
+    try:
+        r = httpx.get(f"{MP_API_BASE}/{recurso}/{identificador}", headers=_headers_mp(), timeout=15)
+        r.raise_for_status()
+        dados = r.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Falha ao consultar assinatura.") from exc
+    chave = dados.get("preapproval_id") if cobranca else identificador
+    assinatura = sessao.get(Assinatura, chave) if chave else None
+    if not assinatura:
+        return {"processado": False}
+    if not cobranca:
+        estado = dados.get("status")
+        if estado in ("authorized", "paused", "cancelled", "pending") and assinatura.estado != "cancelled":
+            assinatura.estado = estado
+            if estado == "cancelled":
+                assinatura.escopo = None
+            sessao.commit()
+        return {"estado": assinatura.estado}
+    id_pagamento = (dados.get("payment") or {}).get("id")
+    if not id_pagamento:
+        return {"processado": False}
+    return processar_notificacao_mercadopago(sessao, str(id_pagamento), assinatura)
+
+
 def processar_notificacao_mercadopago(
     sessao: Session,
     payment_id: str,
+    assinatura: Assinatura | None = None,
 ) -> dict[str, Any]:
     """Consulta o pagamento no Mercado Pago e atualiza contrato/permissões de forma idempotente."""
     payment_id_str = str(payment_id).strip()
@@ -414,7 +462,30 @@ def processar_notificacao_mercadopago(
     valor_pago = mp_payment.get("transaction_amount")
     metodo = mp_payment.get("payment_method_id")
 
-    pgto = _buscar_pagamento_local(sessao, payment_id_str, external_ref, metadata)
+    renovacao = False
+    if assinatura:
+        contrato_id = assinatura.contrato_id
+        sessao.scalar(select(Contrato).where(Contrato.id_cont == contrato_id).with_for_update())
+        pgto = sessao.scalar(select(Pgto).filter_by(mp_payment_id=payment_id_str))
+        if pgto and pgto.fk_Contrato_id_cont != contrato_id:
+            raise HTTPException(409, "Pagamento já vinculado a outro contrato.")
+        if not pgto:
+            original = sessao.scalar(select(Pgto).filter_by(fk_Contrato_id_cont=contrato_id).order_by(Pgto.id_pgto))
+            if not original or (external_ref and external_ref != original.mp_external_reference):
+                raise HTTPException(409, "Referência da assinatura divergente.")
+            if mp_status != "approved":
+                return {"processado": False}
+            if original.mp_payment_id:
+                renovacao = True
+                pgto = Pgto(fk_Contrato_id_cont=contrato_id, valor_pagamento=original.valor_pagamento,
+                            dados_ativacao_json=original.dados_ativacao_json)
+                sessao.add(pgto)
+            else:
+                pgto = original
+    else:
+        pgto = _buscar_pagamento_local(sessao, payment_id_str, external_ref, metadata)
+        if pgto and sessao.scalar(select(Assinatura).filter_by(contrato_id=pgto.fk_Contrato_id_cont)):
+            return {"processado": False, "motivo": "Aguardando notificação de cobrança da assinatura."}
     if not pgto:
         return {
             "processado": False,
@@ -449,10 +520,10 @@ def processar_notificacao_mercadopago(
 
     if mp_status == "approved":
         valor_esperado = float(pgto.valor_pagamento or contrato.valor_contrato or 0)
-        if valor_pago is not None and float(valor_pago) + 0.01 < valor_esperado:
+        if valor_pago is None or mp_payment.get("currency_id","BRL") != "BRL" or round(float(valor_pago)*100) != round(valor_esperado*100):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Valor pago no Mercado Pago é inferior ao valor do contrato.",
+                detail="Valor ou moeda incompatível com o contrato.",
             )
 
         ja_aprovado = pgto.status_pagamento == "Pago" and contrato.status_contrato == "ativo"
@@ -465,18 +536,18 @@ def processar_notificacao_mercadopago(
                 if pgto.dados_ativacao_json
                 else {}
             )
-            ativar_contrato_e_permissoes(
-                sessao=sessao,
-                usuario=usuario,
-                contrato=contrato,
-                nome_plano=nome_plano,
-                dados_ativacao=dados_ativacao,
-            )
+            if renovacao:
+                from calendar import monthrange
+                inicio = max(contrato.data_fim or date.today(), date.today())
+                ano, mes = inicio.year + int(inicio.month == 12), inicio.month % 12 + 1
+                contrato.data_fim = date(ano, mes, min(inicio.day, monthrange(ano, mes)[1]))
+            else:
+                ativar_contrato_e_permissoes(sessao, usuario, contrato, nome_plano, dados_ativacao)
 
             nota_existente = sessao.execute(
                 select(Nota_fiscal).where(Nota_fiscal.fk_Contrato_id_cont == contrato.id_cont)
             ).scalars().first()
-            if not nota_existente:
+            if renovacao or not nota_existente:
                 sessao.add(
                     Nota_fiscal(
                         valor_nota=pgto.valor_pagamento or contrato.valor_contrato or 0,
@@ -566,6 +637,7 @@ def consultar_e_sincronizar_pagamento(
         "valor": float(pgto.valor_pagamento) if pgto.valor_pagamento is not None else None,
         "status_pagamento": pgto.status_pagamento,
         "status_contrato": contrato.status_contrato if contrato else None,
+        "data_fim": contrato.data_fim if contrato else None,
         "mp_preference_id": pgto.mp_preference_id,
         "mp_payment_id": pgto.mp_payment_id,
         "mp_status": pgto.mp_status,
@@ -608,3 +680,37 @@ def listar_pagamentos_usuario(sessao: Session, usuario: Usuario) -> list[dict[st
         }
         for pgto, contrato in rows
     ]
+
+
+
+def listar_assinaturas(sessao: Session, usuario: Usuario):
+    registros = sessao.execute(
+        select(Assinatura, Contrato, Plano)
+        .join(Contrato, Assinatura.contrato_id == Contrato.id_cont)
+        .join(Plano, Contrato.fk_Plano_id_plano == Plano.id_plano)
+        .where(Assinatura.usuario_id == usuario.id_usuario, Assinatura.escopo.is_not(None))
+    )
+    return [{"contrato": c.id_cont, "plano": p.nome_plano, "estado": a.estado,
+             "valor": float(c.valor_contrato), "data_fim": c.data_fim if c.status_contrato == "ativo" else None,
+             "link": a.link if a.estado == "pending" else None}
+            for a, c, p in registros]
+
+
+def cancelar_assinatura(sessao: Session, usuario: Usuario, contrato_id: int):
+    assinatura = sessao.scalar(select(Assinatura).filter_by(
+        contrato_id=contrato_id, usuario_id=usuario.id_usuario).with_for_update())
+    if not assinatura:
+        raise HTTPException(404, "Assinatura não encontrada.")
+    if assinatura.estado != "cancelled":
+        try:
+            r = httpx.put(f"{MP_API_BASE}/preapproval/{assinatura.id_mp}",
+                          headers=_headers_mp(), json={"status":"cancelled"}, timeout=15)
+            r.raise_for_status()
+            if r.json().get("status") != "cancelled":
+                raise HTTPException(502, "Cancelamento ainda não confirmado.")
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "Não foi possível confirmar o cancelamento.") from exc
+        assinatura.estado = "cancelled"
+        assinatura.escopo = None
+        sessao.commit()
+    return {"estado": assinatura.estado}

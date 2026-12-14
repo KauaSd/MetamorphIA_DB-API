@@ -1,3 +1,5 @@
+from services.disciplinas import normalizar_chave_disciplina
+from services.selecao import exigir_escrita_institucional, exigir_ativo, bloqueados
 import json
 from database import (
     Escola,
@@ -23,8 +25,9 @@ def _normalizar_disciplinas_lista(valor) -> list[str]:
     vistos: set[str] = set()
     for item in itens:
         txt = str(item or "").strip()
-        if txt and txt.lower() not in vistos:
-            vistos.add(txt.lower())
+        chave = normalizar_chave_disciplina(txt)
+        if chave and chave not in vistos:
+            vistos.add(chave)
             limpos.append(txt)
     return limpos
 
@@ -95,8 +98,10 @@ def AdicionarTurma(sessao: Session, form: TurmaRequest, id_prof: int):
                 detail="Apenas o administrador da escola pode criar ou editar turmas.",
             )
 
+        exigir_ativo(sessao, id_prof, "escolas", id_escola)
         turmas_escola = sessao.execute(
-            select(Turma).where(Turma.fk_Escola_id_escola == id_escola)
+            select(Turma).where(Turma.fk_Escola_id_escola == id_escola,
+                                Turma.id_turma.notin_(bloqueados(sessao, id_prof, "turmas")))
         ).scalars().all()
 
         max_turmas = ctx["max_turmas"]
@@ -173,7 +178,9 @@ def EditarTurma(sessao: Session, id_turma: int, form: TurmaRequest, id_prof: int
                 detail="Apenas o administrador da escola pode editar esta turma",
             )
 
+        exigir_ativo(sessao, id_prof, "turmas", turma.id_turma)
         if form.id_escola and form.id_escola != turma.fk_Escola_id_escola:
+            exigir_ativo(sessao, id_prof, "escolas", form.id_escola)
             ctx_dest = obter_contexto_escola(sessao, id_prof, form.id_escola)
             if ctx_dest["papel"] not in ("adm", "adm_sistema"):
                 raise HTTPException(
@@ -192,6 +199,11 @@ def EditarTurma(sessao: Session, id_turma: int, form: TurmaRequest, id_prof: int
         if form.disciplinas is not None:
             discs = _disciplinas_obrigatorias(form.disciplinas)
             turma.disciplinas_json = json.dumps(discs, ensure_ascii=False)
+            # A lista individual do próprio docente não deve sobrepor a edição que ele acaba de salvar.
+            vinculo = sessao.scalar(select(TurmaProfessor).filter_by(
+                fk_Turma_id_turma=turma.id_turma, fk_Usuario_id_usuario=id_prof))
+            if vinculo:
+                vinculo.disciplinas_json = turma.disciplinas_json
         sessao.commit()
         sessao.refresh(turma)
         return {
@@ -230,6 +242,7 @@ def DeletaTurma(sessao: Session, id_turma: int, id_prof: int):
                 detail="Você não tem permissão para apagar esta turma",
             )
 
+        exigir_escrita_institucional(sessao, "turmas", id_turma)
         alunos_turma = sessao.execute(
             select(Aluno).where(Aluno.fk_Turma_id_turma == id_turma)
         ).scalars().all()

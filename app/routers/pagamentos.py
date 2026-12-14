@@ -56,6 +56,8 @@ async def webhook_mercadopago(
         data_id=payment_id or None,
     )
 
+    if tipo_evento in ("subscription_preapproval", "subscription_authorized_payment"):
+        return fn_pagamentos.notificar_assinatura(sessao, tipo_evento, payment_id)
     if tipo_evento and tipo_evento != "payment":
         return {"ignorado": True, "motivo": f"Evento '{tipo_evento}' não requer processamento."}
 
@@ -72,6 +74,23 @@ def listar_meus_pagamentos(
 ):
     """Lista os pagamentos e contratos do usuário autenticado."""
     return fn_pagamentos.listar_pagamentos_usuario(sessao, usuario_logado)
+
+
+@Pagamentos_router.get("/assinaturas")
+def minhas_assinaturas(
+    sessao: Session = Depends(pegar_bd),
+    usuario: Usuario = Depends(pegar_professor_logado),
+):
+    return fn_pagamentos.listar_assinaturas(sessao, usuario)
+
+
+@Pagamentos_router.post("/assinaturas/{contrato_id}/cancelar")
+def cancelar_assinatura(
+    contrato_id: int,
+    sessao: Session = Depends(pegar_bd),
+    usuario: Usuario = Depends(pegar_professor_logado),
+):
+    return fn_pagamentos.cancelar_assinatura(sessao, usuario, contrato_id)
 
 
 @Pagamentos_router.get("/{id_pgto}")
@@ -98,3 +117,13 @@ def sincronizar_pagamento(
     return fn_pagamentos.consultar_e_sincronizar_pagamento(
         sessao, usuario_logado, id_pgto, mp_payment_id=dados.mp_payment_id
     )
+
+
+
+@Pagamentos_router.post("/assinaturas", status_code=201)
+def criar_assinatura(
+    dados: CheckoutPlanoRequest,
+    sessao: Session = Depends(pegar_bd),
+    usuario: Usuario = Depends(pegar_professor_logado),
+):
+    return fn_pagamentos.iniciar_checkout_plano(sessao, usuario, dados, recorrente=True)

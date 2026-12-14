@@ -1,3 +1,4 @@
+from services.selecao import vigente, situacao
 from datetime import datetime, timedelta, timezone
 import os
 import re
@@ -224,10 +225,10 @@ def obter_claims_jwt_usuario(sessao: Session, usuario: Usuario) -> dict[str, Any
         )
     ).scalars().all()
 
-    nomes_planos = [planos_map.get(c.fk_Plano_id_plano, "normal") for c in contratos_usuario]
+    nomes_planos = [planos_map.get(c.fk_Plano_id_plano, "normal") for c in contratos_usuario if vigente(sessao,c,planos_map.get(c.fk_Plano_id_plano))]
     if grupo and grupo.fk_Contrato_id_cont:
         cont_grupo = sessao.get(Contrato, grupo.fk_Contrato_id_cont)
-        if cont_grupo and cont_grupo.status_contrato == "ativo":
+        if cont_grupo and vigente(sessao,cont_grupo,planos_map.get(cont_grupo.fk_Plano_id_plano)):
             nomes_planos.append(planos_map.get(cont_grupo.fk_Plano_id_plano, "normal"))
 
     vinc_escs = sessao.execute(
@@ -237,7 +238,7 @@ def obter_claims_jwt_usuario(sessao: Session, usuario: Usuario) -> dict[str, Any
         esc = sessao.get(Escola, ve.fk_Escola_id_escola)
         if esc and esc.fk_Contrato_id_cont:
             cont_esc = sessao.get(Contrato, esc.fk_Contrato_id_cont)
-            if cont_esc and cont_esc.status_contrato == "ativo":
+            if cont_esc and vigente(sessao,cont_esc,planos_map.get(cont_esc.fk_Plano_id_plano)):
                 nomes_planos.append(planos_map.get(cont_esc.fk_Plano_id_plano, "normal"))
 
     prioridade = {"institucional_plus": 4, "institucional": 3, "pro": 2, "normal": 1}
@@ -286,6 +287,8 @@ def obter_claims_jwt_usuario(sessao: Session, usuario: Usuario) -> dict[str, Any
 
 def emitir_par_tokens(sessao: Session, usuario: Usuario) -> Token:
     """Emite access_token curto e refresh_token longo (com rotação e token_version)."""
+    from services.selecao import exigir_rede_vigente
+    exigir_rede_vigente(sessao, usuario)
     claims = obter_claims_jwt_usuario(sessao, usuario)
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = security.criar_access_token(
@@ -424,7 +427,10 @@ def obter_perfil_completo_usuario(sessao: Session, usuario: Usuario) -> dict[str
         if decorrido < timedelta(days=30):
             dias_restantes_nome_real = max(1, 30 - decorrido.days)
 
+    escolha = situacao(sessao, usuario.id_usuario)
     return {
+        "selecao_obrigatoria": escolha["obrigatoria"],
+        "selecao_disponivel": escolha["disponivel"],
         "id_usuario": usuario.id_usuario,
         "nome_usuario": usuario.nome_usuario,
         "nome_real": getattr(usuario, "nome_real", None),

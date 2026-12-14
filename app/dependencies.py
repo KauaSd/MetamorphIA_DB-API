@@ -73,6 +73,8 @@ def pegar_professor_logado(
         raise credentials_exception
     if versao_token is None and versao_atual > 1:
         raise credentials_exception
+    from services.selecao import exigir_rede_vigente
+    exigir_rede_vigente(sessao, professor)
     return professor
 
 

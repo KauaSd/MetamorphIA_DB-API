@@ -1,9 +1,11 @@
+from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 import re
 import secrets
 from typing import Any, Optional
 
 from config.settings import settings
+from services.selecao import exigir_escrita_institucional, vigente, exigir_ativo, bloqueados
 from database import (
     Aluno,
     Contrato,
@@ -116,11 +118,11 @@ def obter_contexto_escola(
     contrato = None
     if escola.fk_Contrato_id_cont:
         cand = sessao.get(Contrato, escola.fk_Contrato_id_cont)
-        if cand and cand.status_contrato == "ativo":
+        if cand and vigente(sessao, cand, planos_map.get(cand.fk_Plano_id_plano)):
             contrato = cand
     if not contrato and grupo and grupo.fk_Contrato_id_cont:
         cand = sessao.get(Contrato, grupo.fk_Contrato_id_cont)
-        if cand and cand.status_contrato == "ativo":
+        if cand and vigente(sessao, cand, planos_map.get(cand.fk_Plano_id_plano)):
             contrato = cand
 
     plano_obj = planos_map.get(contrato.fk_Plano_id_plano) if contrato else planos_por_nome["normal"]
@@ -187,7 +189,7 @@ def obter_contexto_escola(
 
     institucional_flag = nome_plano in ("institucional", "institucional_plus")
     codigo_conv = getattr(escola, "codigo_convite", None)
-    if institucional_flag and not codigo_conv:
+    if nome_plano == "institucional" and not codigo_conv:
         codigo_conv = f"ESC-{secrets.token_hex(3).upper()}"
         escola.codigo_convite = codigo_conv
         sessao.commit()
@@ -199,7 +201,7 @@ def obter_contexto_escola(
         "id_contrato": contrato.id_cont if contrato else None,
         "plano": nome_plano,
         "institucional": institucional_flag,
-        "codigo_convite": codigo_conv if papel in ("adm", "adm_sistema") and institucional_flag else None,
+        "codigo_convite": codigo_conv if papel in ("adm", "adm_sistema") and nome_plano == "institucional" else None,
         "papel": papel,
         "pode_chat": pode_chat,
         "tags_areas": tags_lista,
@@ -333,6 +335,7 @@ def criar_escola_no_grupo(
         )
     ).scalars().all()
 
+    contratos_user = [c for c in contratos_user if vigente(sessao,c,planos_por_id[c.fk_Plano_id_plano].nome_plano)]
     contrato_normal = next(
         (c for c in contratos_user if planos_por_id[c.fk_Plano_id_plano].nome_plano == "normal"),
         None,
@@ -344,9 +347,14 @@ def criar_escola_no_grupo(
 
     qtd_normal = 0
     qtd_pro = 0
+    inativas = bloqueados(sessao, usuario.id_usuario, "escolas")
     for esc in escolas_grupo:
+        if esc.id_escola in inativas:
+            continue
         c_esc = sessao.get(Contrato, esc.fk_Contrato_id_cont) if esc.fk_Contrato_id_cont else None
         p_nome = planos_por_id[c_esc.fk_Plano_id_plano].nome_plano if c_esc else "normal"
+        if p_nome == "pro" and not vigente(sessao, c_esc, p_nome):
+            p_nome = "normal"
         if p_nome == "normal":
             qtd_normal += 1
         elif p_nome == "pro":
@@ -433,7 +441,7 @@ def criar_escola_no_grupo(
 
 
 PLANOS_PAGOS_PRECOS: dict[str, float] = {
-    "pro": 49.90,
+    "pro": 44.90,
     "institucional": 199.90,
     "institucional_plus": 999.90,
 }
@@ -465,7 +473,32 @@ def ativar_contrato_e_permissoes(
     )
     contrato.status_contrato = "ativo"
     contrato.data_inicio = date.today()
-    contrato.data_fim = date.today() + timedelta(days=30)
+    inicio = date.today()
+    if nome_plano == "pro":
+        anterior = sessao.scalar(
+            select(Contrato.data_fim).join(User_cont, User_cont.fk_Contrato_id_cont == Contrato.id_cont)
+            .where(User_cont.fk_Usuario_id_usuario == usuario.id_usuario, User_cont.eh_pagador.is_(True),
+                   Contrato.id_cont != contrato.id_cont,
+                   Contrato.fk_Plano_id_plano == contrato.fk_Plano_id_plano,
+                   Contrato.status_contrato == "ativo", Contrato.data_fim > inicio)
+            .order_by(Contrato.data_fim.desc()).limit(1)
+        )
+        inicio = anterior or inicio
+    elif nome_plano == "institucional" and cfg.get("id_escola"):
+        anterior = sessao.scalar(
+            select(Contrato.data_fim).join(Escola, Escola.fk_Contrato_id_cont == Contrato.id_cont)
+            .where(Escola.id_escola == cfg["id_escola"], Contrato.status_contrato == "ativo",
+                   Contrato.fk_Plano_id_plano == contrato.fk_Plano_id_plano,
+                   Contrato.data_fim > inicio)
+        )
+        inicio = anterior or inicio
+    if cfg.get("meses") in (1, 6, 12):
+        ano, mes = divmod(inicio.month - 1 + cfg["meses"], 12)
+        ano += inicio.year
+        mes += 1
+        contrato.data_fim = date(ano, mes, min(inicio.day, monthrange(ano, mes)[1]))
+    else:
+        contrato.data_fim = inicio + timedelta(days=30)
 
     id_escola_afetada = None
     id_grupo_afetado = grupo_principal.id_grupo
@@ -858,7 +891,7 @@ def obter_codigo_escola(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Apenas o administrador da escola pode gerenciar o código de convite.",
         )
-    if ctx["plano"] not in ("institucional", "institucional_plus"):
+    if ctx["plano"] != "institucional":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="O código de convite da escola é exclusivo de escolas com plano Institucional.",
@@ -887,7 +920,7 @@ def convidar_professor_escola(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Apenas o administrador da escola pode convidar professores.",
         )
-    if ctx["plano"] not in ("institucional", "institucional_plus"):
+    if ctx["plano"] != "institucional":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Convites por código são exclusivos de escolas com plano Institucional.",
@@ -1135,6 +1168,11 @@ def aceitar_convite_escola(
         )
 
     esc = sessao.get(Escola, convite_match.fk_Escola_id_escola)
+    if not esc:
+        raise HTTPException(404, "Escola não encontrada.")
+    exigir_escrita_institucional(sessao, "escolas", esc.id_escola)
+    if usuario.tipo_usuario in ("adm_institucional", "prof_institucional"):
+        raise HTTPException(403, "Contas institucionais são gerenciadas pela equipe.")
     vinc = sessao.execute(
         select(User_esc).where(
             User_esc.fk_Usuario_id_usuario == usuario.id_usuario,
@@ -1191,16 +1229,11 @@ def adicionar_professor_grupo_institucional(
     dados: AdicionarProfessorRequest,
 ) -> dict[str, Any]:
     """Cria/vincula um professor institucional no grupo e em múltiplas escolas da rede (Institucional+)."""
+    if adm_logado.tipo_usuario != "adm_sistema":
+        raise HTTPException(403, "Somente a equipe MetamorphIA gerencia os professores da rede.")
     grupo = sessao.get(Grupo, id_grupo)
     if not grupo:
-        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
-    eh_adm_grupo = grupo.fk_Usuario_id_usuario == adm_logado.id_usuario
-    if not eh_adm_grupo and adm_logado.tipo_usuario not in ("adm_institucional", "adm_sistema"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Apenas o administrador institucional do grupo pode gerenciar professores da rede.",
-        )
-
+        raise HTTPException(404, "Grupo não encontrado.")
     contrato = sessao.get(Contrato, grupo.fk_Contrato_id_cont) if grupo.fk_Contrato_id_cont else None
     planos_map = {p.id_plano: p.nome_plano for p in garantir_planos_iniciais(sessao).values()}
     if not contrato or planos_map.get(contrato.fk_Plano_id_plano) != "institucional_plus":
@@ -1243,8 +1276,10 @@ def adicionar_professor_grupo_institucional(
         sessao.add(prof)
         sessao.flush()
     else:
-        if prof.tipo_usuario == "normal":
-            prof.tipo_usuario = "prof_institucional"
+        if prof.tipo_usuario != "prof_institucional" or not sessao.scalar(
+            select(User_grupo).filter_by(fk_Grupo_id_grupo=id_grupo, fk_Usuario_id_usuario=prof.id_usuario)
+        ):
+            raise HTTPException(409, "E-mail já vinculado a outra conta. Use um e-mail institucional exclusivo.")
         if tags_str:
             prof.tags_usuario = tags_str
 
@@ -1496,6 +1531,9 @@ def remover_professor_escola(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Apenas o administrador da escola pode remover professores.",
         )
+    exigir_escrita_institucional(sessao, "escolas", id_escola)
+    if ctx["plano"] == "institucional_plus" and adm_logado.tipo_usuario != "adm_sistema":
+        raise HTTPException(403, "O cadastro de profissionais da rede é gerenciado pela MetamorphIA.")
     vinc = sessao.execute(
         select(User_esc).where(
             User_esc.fk_Usuario_id_usuario == id_professor,
@@ -1565,15 +1603,11 @@ def remover_professor_grupo(
     id_professor: int,
 ) -> dict[str, Any]:
     """Remove um professor do grupo Institucional+ e de todas as escolas do grupo."""
+    if adm_logado.tipo_usuario != "adm_sistema":
+        raise HTTPException(403, "Somente a equipe MetamorphIA gerencia os professores da rede.")
     grupo = sessao.get(Grupo, id_grupo)
     if not grupo:
-        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
-    if grupo.fk_Usuario_id_usuario != adm_logado.id_usuario and adm_logado.tipo_usuario not in ("adm_institucional", "adm_sistema"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Apenas o administrador institucional do grupo pode remover professores da rede.",
-        )
-
+        raise HTTPException(404, "Grupo não encontrado.")
     vg = sessao.execute(
         select(User_grupo).where(
             User_grupo.fk_Usuario_id_usuario == id_professor,
@@ -1685,6 +1719,7 @@ def editar_escola_usuario(
     nome_escola: str,
 ) -> dict[str, Any]:
     """Atualiza o nome de uma escola caso o usuário seja administrador dela."""
+    exigir_ativo(sessao, usuario.id_usuario, "escolas", id_escola)
     ctx = obter_contexto_escola(sessao, usuario.id_usuario, id_escola)
     if ctx["papel"] not in ("adm", "adm_sistema"):
         raise HTTPException(
@@ -1719,6 +1754,7 @@ def deletar_escola_usuario(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Apenas o administrador da escola pode excluí-la.",
         )
+    exigir_escrita_institucional(sessao, "escolas", id_escola)
     escola = sessao.get(Escola, id_escola)
     if not escola:
         raise HTTPException(status_code=404, detail="Escola não encontrada.")
@@ -1822,3 +1858,117 @@ def validar_e_registrar_cota_ia(
 
     sessao.add(UsoIA(id_prof=usuario.id_usuario, tipo=tipo))
     sessao.commit()
+
+
+def _escola_para_solicitacao(sessao: Session, codigo: str) -> Escola:
+    escola = sessao.scalar(
+        select(Escola).join(Contrato, Escola.fk_Contrato_id_cont == Contrato.id_cont)
+        .join(Plano, Contrato.fk_Plano_id_plano == Plano.id_plano)
+        .where(Escola.codigo_convite == codigo, Plano.nome_plano == "institucional",
+               Contrato.status_contrato == "ativo",
+               (Contrato.data_fim.is_(None)) | (Contrato.data_fim >= date.today()))
+        .with_for_update()
+    )
+    if not escola:
+        raise HTTPException(404, "Código inválido ou escola indisponível.")
+    return escola
+
+
+def solicitar_acesso_escola(sessao: Session, usuario: Usuario, codigo: str):
+    if usuario.tipo_usuario in ("adm_institucional", "prof_institucional"):
+        raise HTTPException(403, "A conta de rede é gerenciada pela MetamorphIA.")
+    escola = _escola_para_solicitacao(sessao, codigo.strip().upper())
+    if sessao.scalar(select(User_esc).filter_by(
+        fk_Usuario_id_usuario=usuario.id_usuario, fk_Escola_id_escola=escola.id_escola
+    )):
+        raise HTTPException(409, "Você já faz parte desta escola.")
+    filtro = dict(fk_Escola_id_escola=escola.id_escola, fk_Usuario_convidado_id=usuario.id_usuario)
+    if not sessao.scalar(select(ConviteEscola).filter_by(**filtro, status="solicitado")):
+        sessao.add(ConviteEscola(**filtro, email_convidado=usuario.email_usuario or "",
+                                 codigo_convite=escola.codigo_convite, status="solicitado",
+                                 criado_por_id=usuario.id_usuario))
+        sessao.commit()
+    return {"status": "solicitado"}
+
+
+def decidir_solicitacao(sessao: Session, usuario: Usuario, escola_id: int, pedido_id: int, aprovar: bool):
+    ctx = obter_contexto_escola(sessao, usuario.id_usuario, escola_id)
+    if ctx["papel"] not in ("adm", "adm_sistema") or ctx["plano"] != "institucional":
+        raise HTTPException(403, "Apenas a administração da escola pode decidir solicitações.")
+    escola = sessao.scalar(select(Escola).filter_by(id_escola=escola_id).with_for_update())
+    pedido = sessao.scalar(select(ConviteEscola).filter_by(
+        id_convite=pedido_id, fk_Escola_id_escola=escola_id).with_for_update())
+    if not pedido:
+        raise HTTPException(404, "Solicitação não encontrada.")
+    if pedido.status != "solicitado":
+        raise HTTPException(409, "Solicitação já respondida.")
+    if aprovar:
+        _escola_para_solicitacao(sessao, escola.codigo_convite)
+        prof = sessao.get(Usuario, pedido.fk_Usuario_convidado_id)
+        if not prof or prof.tipo_usuario in ("adm_institucional", "prof_institucional"):
+            raise HTTPException(409, "Conta indisponível para vínculo.")
+        vinculos = sessao.scalars(select(User_esc).filter_by(fk_Escola_id_escola=escola_id)).all()
+        if not any(v.fk_Usuario_id_usuario == prof.id_usuario for v in vinculos):
+            if sum(v.papel == "professor" for v in vinculos) >= (ctx["max_usuarios"] or 1):
+                raise HTTPException(409, "Limite de professores atingido.")
+            sessao.add(User_esc(fk_Escola_id_escola=escola_id, fk_Usuario_id_usuario=prof.id_usuario,
+                                papel="professor", pode_chat=True, tags_areas=prof.tags_usuario))
+    pedido.status = "aceito" if aprovar else "recusado"
+    pedido.respondido_em = datetime.now(timezone.utc)
+    sessao.commit()
+    invalidar_cache_permissoes()
+    return {"status": pedido.status}
+
+
+def registrar_contato_rede(sessao: Session, email: str):
+    from database import ContatoRede
+    from email.message import EmailMessage
+    import smtplib
+    import ssl
+
+    contato = ContatoRede(email=email)
+    sessao.add(contato)
+    sessao.commit()
+    if settings.MAIL_USERNAME and settings.MAIL_PASSWORD:
+        msg = EmailMessage()
+        msg["To"] = "metamorphialtda@gmail.com"
+        msg["From"] = settings.MAIL_USERNAME
+        msg["Reply-To"] = email
+        msg["Subject"] = "Contato comercial — Institucional+"
+        msg.set_content(f"Uma rede solicitou contato pelo site. E-mail informado: {email}")
+        try:
+            with smtplib.SMTP(settings.MAIL_SERVER, settings.MAIL_PORT, timeout=10) as smtp:
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.login(settings.MAIL_USERNAME, settings.MAIL_PASSWORD)
+                smtp.send_message(msg)
+        except OSError:
+            return {"email_enviado": False}
+        contato.enviado_em = datetime.now(timezone.utc)
+        sessao.commit()
+    return {"email_enviado": contato.enviado_em is not None}
+
+
+def listar_solicitacoes(sessao: Session, usuario: Usuario, escola_id: int, busca: str, pagina: int):
+    from sqlalchemy import func, or_
+
+    ctx = obter_contexto_escola(sessao, usuario.id_usuario, escola_id)
+    if ctx["papel"] not in ("adm", "adm_sistema") or ctx["plano"] != "institucional":
+        raise HTTPException(403, "Apenas a administração da escola pode consultar solicitações.")
+    consulta = select(
+        ConviteEscola.id_convite.label("id"), Usuario.nome_usuario.label("nome"),
+        Usuario.email_usuario.label("email")
+    ).join(Usuario, Usuario.id_usuario == ConviteEscola.fk_Usuario_convidado_id).where(
+        ConviteEscola.fk_Escola_id_escola == escola_id, ConviteEscola.status == "solicitado"
+    )
+    total = sessao.scalar(select(func.count()).select_from(consulta.subquery()))
+    termo = busca.strip()
+    filtrados = total
+    if termo:
+        consulta = consulta.where(or_(
+            Usuario.nome_usuario.icontains(termo, autoescape=True),
+            Usuario.email_usuario.icontains(termo, autoescape=True),
+        ))
+        filtrados = sessao.scalar(select(func.count()).select_from(consulta.subquery()))
+    itens = sessao.execute(consulta.order_by(ConviteEscola.id_convite)
+                            .limit(8).offset((pagina - 1) * 8)).mappings().all()
+    return {"total": total, "filtrados": filtrados, "itens": [dict(i) for i in itens]}

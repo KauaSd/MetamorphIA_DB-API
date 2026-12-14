@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 import re
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Optional, Literal
 from fastapi import Form
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
@@ -304,6 +304,8 @@ class AtualizarTagsRequest(BaseModel):
 
 
 class CheckoutPlanoRequest(ContratarPlanoRequest):
+    meses: Literal[1, 6, 12] = 1
+    professores: int = Field(default=5, ge=5, le=10000, strict=True)
     success_url: Optional[str] = Field(None, max_length=500)
     failure_url: Optional[str] = Field(None, max_length=500)
     pending_url: Optional[str] = Field(None, max_length=500)

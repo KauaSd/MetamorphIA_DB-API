@@ -124,6 +124,14 @@ class Escola(base):
     fk_Contrato_id_cont = Column(Integer, ForeignKey("contrato.id_cont"), nullable=True)
 
 
+class ContatoRede(base):
+    __tablename__ = "contato_rede"
+    id = Column(Integer, primary_key=True)
+    email = Column(String(150), nullable=False)
+    criado_em = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    enviado_em = Column(DateTime(timezone=True), nullable=True)
+
+
 class ConviteEscola(base):
     __tablename__ = "convite_escola"
     id_convite = Column(Integer, primary_key=True, autoincrement=True)
@@ -180,6 +188,24 @@ class Nota_fiscal(base):
     valor_nota = Column(Numeric(10, 2), nullable=False)
     data_emissao = Column(Date, nullable=False, default=date.today)
     fk_Contrato_id_cont = Column(Integer, ForeignKey("contrato.id_cont"), nullable=False)
+
+
+class SelecaoPlano(base):
+    __tablename__ = "selecao_plano"
+    usuario_id = Column(Integer, ForeignKey("usuario.id_usuario", ondelete="CASCADE"), primary_key=True)
+    ciclo = Column(Integer, nullable=False)
+    confirmada = Column(Date, nullable=False)
+    arquivados = Column(Text, nullable=False)
+
+
+class Assinatura(base):
+    __tablename__ = "assinatura_mp"
+    id_mp = Column(String(150), primary_key=True)
+    usuario_id = Column(Integer, ForeignKey("usuario.id_usuario"), nullable=False, index=True)
+    contrato_id = Column(Integer, ForeignKey("contrato.id_cont"), nullable=False, unique=True)
+    escopo = Column(String(200), nullable=True, unique=True)
+    estado = Column(String(30), nullable=False, default="pending")
+    link = Column(Text, nullable=True)
 
 
 class Pgto(base):
