@@ -15,7 +15,25 @@ from slowapi.middleware import SlowAPIMiddleware
 
 _eh_producao = settings.ENVIRONMENT == "production"
 
+import asyncio
+from contextlib import asynccontextmanager, suppress
+
+
+@asynccontextmanager
+async def lifespan(app):
+    from services.storage import executar_fila_pei, _supabase_configurado
+    tarefa = asyncio.create_task(executar_fila_pei()) if _supabase_configurado() else None
+    try:
+        yield
+    finally:
+        if tarefa:
+            tarefa.cancel()
+            with suppress(asyncio.CancelledError):
+                await tarefa
+
+
 app = FastAPI(
+    lifespan=lifespan,
     docs_url=None if _eh_producao else "/docs",
     redoc_url=None if _eh_producao else "/redoc",
     openapi_url=None if _eh_producao else "/openapi.json",

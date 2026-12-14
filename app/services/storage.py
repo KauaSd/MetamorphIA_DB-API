@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from datetime import datetime, timezone, timedelta
+from sqlalchemy.orm import object_session
+import database
 import base64
 from pathlib import Path
 import re
@@ -113,6 +118,15 @@ def _deletar_supabase(caminho_supabase: str) -> None:
 
 def ler_bytes_registro_anexo(reg: ArquivoAnexo) -> bytes:
     """Lê os bytes de um ArquivoAnexo (Supabase Storage ou disco local) após validação de permissão."""
+    if reg.caminho_arquivo.startswith("fila-pei://"):
+        sessao = object_session(reg)
+        if sessao is None:
+            raise HTTPException(503, "Arquivo temporariamente indisponível.")
+        envio = sessao.get(database.EnvioPei, reg.id_arquivo)
+        if envio:
+            return envio.conteudo
+        # O envio pode ter terminado entre a consulta do anexo e a leitura.
+        sessao.refresh(reg)
     if reg.caminho_arquivo.startswith("supabase://"):
         return _download_supabase(reg.caminho_arquivo)
 
@@ -165,6 +179,7 @@ def salvar_arquivo_anexo(
     data_url_ou_b64: Optional[str],
     file_id_override: Optional[str] = None,
     download_url_override: Optional[str] = None,
+    enfileirar_pei: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Salva os bytes no Supabase Storage (ou pasta local em dev) e registra metadados no banco."""
     if not data_url_ou_b64:
@@ -182,7 +197,9 @@ def salvar_arquivo_anexo(
     nome_seguro = _sanitizar_nome_arquivo(nome_arquivo)
     mime = mime_type or "application/octet-stream"
 
-    if _supabase_configurado():
+    if enfileirar_pei and _supabase_configurado():
+        caminho_salvo = "fila-pei://" + file_id
+    elif _supabase_configurado():
         object_key = f"usuario_{id_prof}/aluno_{id_aluno or 0}/{file_id}_{nome_seguro}"
         caminho_salvo = _upload_supabase(object_key, raw_bytes, mime)
     else:
@@ -208,6 +225,8 @@ def salvar_arquivo_anexo(
     )
     sessao.add(reg)
     sessao.flush()
+    if caminho_salvo.startswith("fila-pei://"):
+        sessao.add(database.EnvioPei(arquivo_id=file_id, conteudo=raw_bytes))
 
     return {
         "file_id": file_id,
@@ -240,6 +259,40 @@ def obter_arquivo_anexo(
         )
 
     return reg, ler_bytes_registro_anexo(reg)
+
+
+def processar_fila_pei() -> bool:
+    fila = database.EnvioPei
+    with Session(database.engine) as sessao:
+        envio = sessao.scalar(select(fila).where(fila.proxima_tentativa <= datetime.now(timezone.utc))
+            .order_by(fila.proxima_tentativa).limit(1).with_for_update(skip_locked=True))
+        if not envio:
+            return False
+        reg = sessao.get(ArquivoAnexo, envio.arquivo_id)
+        if reg and reg.caminho_arquivo.startswith("fila-pei://"):
+            chave = f"usuario_{reg.id_prof}/aluno_{reg.id_aluno}/{reg.id_arquivo}_{_sanitizar_nome_arquivo(reg.nome_arquivo)}"
+            try:
+                reg.caminho_arquivo = _upload_supabase(chave, envio.conteudo, reg.mime_type)
+            except Exception:
+                envio.tentativas += 1
+                espera = min(3600, 10 * 2 ** min(envio.tentativas, 9))
+                envio.proxima_tentativa = datetime.now(timezone.utc) + timedelta(seconds=espera)
+                sessao.commit()
+                logging.warning("Upload de PEI adiado por %s segundos", espera)
+                return True
+        sessao.delete(envio)
+        sessao.commit()
+        return True
+
+
+async def executar_fila_pei():
+    while True:
+        try:
+            if await asyncio.to_thread(processar_fila_pei):
+                continue
+        except Exception:
+            logging.error("Fila de PEI indisponível. Nova tentativa em 5 segundos.")
+        await asyncio.sleep(5)
 
 
 def _remover_registros_e_arquivos(sessao: Session, registros: list[ArquivoAnexo]) -> None:

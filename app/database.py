@@ -4,7 +4,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     Date,
-    DateTime,
+    DateTime, LargeBinary,
     ForeignKey,
     Integer,
     Numeric,
@@ -353,6 +353,15 @@ class ArquivoAnexo(base):
     tamanho_bytes = Column(Integer, nullable=False, default=0)
     caminho_arquivo = Column(String(500), nullable=False)
     criado_em = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class EnvioPei(base):
+    __tablename__ = "envio_pei"
+    arquivo_id = Column(String(64), ForeignKey("arquivo_anexo.id_arquivo", ondelete="CASCADE"), primary_key=True)
+    conteudo = Column(LargeBinary, nullable=False)
+    proxima_tentativa = Column(DateTime(timezone=True), nullable=False, index=True,
+                               default=lambda: datetime.now(timezone.utc))
+    tentativas = Column(Integer, nullable=False, default=0)
 
 
 class Acompanhamento(base):
