@@ -377,6 +377,31 @@ class Acompanhamento(base):
     criado_em = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class VersaoPei(base):
+    __tablename__ = "versao_pei"
+    arquivo_id = Column(String(64), ForeignKey("arquivo_anexo.id_arquivo", ondelete="CASCADE"), primary_key=True)
+    disciplina = Column(String(120), nullable=False)
+    bimestre = Column(Integer, nullable=True)
+
+
+class FavoritoResposta(base):
+    __tablename__ = "favorito_resposta"
+    mensagem_id = Column(Integer, ForeignKey("mensagem.id_mensagem", ondelete="CASCADE"), primary_key=True)
+    docente_id = Column(Integer, ForeignKey("usuario.id_usuario", ondelete="CASCADE"), primary_key=True)
+    criado_em = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class RascunhoPei(base):
+    __tablename__ = "rascunho_pei"
+    id_aluno = Column(Integer, ForeignKey("aluno.id_aluno", ondelete="CASCADE"), primary_key=True)
+    id_prof = Column(Integer, ForeignKey("usuario.id_usuario", ondelete="CASCADE"), primary_key=True)
+    disciplina = Column(String(120), primary_key=True)
+    bimestre = Column(Integer, primary_key=True)
+    conteudo = Column(Text, nullable=False)
+    versao = Column(Integer, nullable=False)
+    __mapper_args__ = {"version_id_col": versao}
+
+
 class PeiDisciplina(base):
     __tablename__ = "pei_disciplina"
     id_pei_disciplina = Column(Integer, primary_key=True, autoincrement=True)

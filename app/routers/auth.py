@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 from typing import Annotated, Optional
@@ -29,7 +30,16 @@ import services.users as users
 Auth_router = APIRouter(prefix="/autenticar", tags=["autenticar"])
 
 
-@Auth_router.get("/me")
+async def limitar_leituras_perfil(request: Request):
+    # Aguarda antes de abrir sessões ou ocupar threads. Reserva conexões para outras rotas.
+    estado = request.app.state
+    if not hasattr(estado, "leituras_perfil"):
+        estado.leituras_perfil = asyncio.Semaphore(6)
+    async with estado.leituras_perfil:
+        yield
+
+
+@Auth_router.get("/me", dependencies=[Depends(limitar_leituras_perfil)])
 def obter_meu_perfil(
     sessao: Session = Depends(pegar_bd),
     professor_logado: professores = Depends(pegar_professor_logado),

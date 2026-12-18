@@ -28,7 +28,8 @@ import httpx
 from config.settings import settings
 from pydantic import BaseModel, Field
 from sqlalchemy import func
-from services.disciplinas import registrar_status_pei_disciplina
+from database import VersaoPei
+from services.disciplinas import listar_status_pei_disciplinas, registrar_status_pei_disciplina
 from services.planos import obter_contexto_escola, validar_e_registrar_cota_ia
 from services.storage import (
     excluir_arquivos_por_conversa,
@@ -838,6 +839,7 @@ def _persistir_pei_e_perfil_gateway(
     resposta_ia: dict[str, Any],
     descricao_enviada: Optional[str] = None,
     componente_curricular: Optional[str] = None,
+    bimestre: Optional[int] = None,
 ) -> dict[str, Any]:
     """Salva o .docx do PEI no Supabase Storage e atualiza perfil_ia + validade de 60 dias no banco."""
     pei_id = (resposta_ia.get("pei_id") or str(uuid.uuid4())).strip()
@@ -857,6 +859,10 @@ def _persistir_pei_e_perfil_gateway(
             enfileirar_pei=True,
             download_url_override=f"/AI/pei/aluno/{aluno_obj.id_aluno}/{pei_id}/docx",
         )
+
+        if componente_curricular:
+            sessao.flush()
+            sessao.add(VersaoPei(arquivo_id=pei_id, disciplina=componente_curricular, bimestre=bimestre))
 
     if descricao_enviada and not aluno_obj.desc_aluno:
         aluno_obj.desc_aluno = descricao_enviada
@@ -958,6 +964,7 @@ async def criar_pei_aluno_ia(
             resposta_ia=resposta,
             descricao_enviada=payload.descricao_aluno,
             componente_curricular=payload.componente_curricular,
+            bimestre=payload.periodo_bimestre,
         )
     except Exception as exc:
         sessao.rollback()
@@ -988,9 +995,19 @@ def listar_peis_aluno_ia(
     )
     validade_str = aluno_obj.pei_valido_ate.strftime("%d/%m/%Y") if aluno_obj.pei_valido_ate else "N/A"
     status_txt = f"Válido até {validade_str}" if pei_esta_valido(aluno_obj) else "Expirado"
+    versoes = {v.arquivo_id: v for v in sessao.scalars(select(VersaoPei).where(
+        VersaoPei.arquivo_id.in_([r.id_arquivo for r in regs])
+    ))}
+    disciplinas = {
+        item["pei_id"]: item["disciplina"]
+        for item in listar_status_pei_disciplinas(sessao, id_aluno)
+        if item["pei_id"]
+    }
     return [
         {
             "pei_id": r.id_arquivo,
+            "disciplina": versoes[r.id_arquivo].disciplina if r.id_arquivo in versoes else disciplinas.get(r.id_arquivo),
+            "bimestre": versoes[r.id_arquivo].bimestre if r.id_arquivo in versoes else None,
             "data": r.criado_em.isoformat() if r.criado_em else "",
             "resumo": f"{r.nome_arquivo} ({status_txt})",
             "arquivo_nome": r.nome_arquivo,
@@ -1050,6 +1067,7 @@ async def importar_pei_aluno_ia(
             id_prof=professor.id_prof,
             resposta_ia=resposta,
             componente_curricular=payload.componente_curricular,
+            bimestre=payload.periodo_bimestre,
         )
     except Exception as exc:
         sessao.rollback()

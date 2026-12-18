@@ -8,6 +8,9 @@ import uuid
 from services.selecao import exigir_ativo
 from database import (
     Acompanhamento,
+    FavoritoResposta,
+    VersaoPei,
+    RascunhoPei,
     AlunoMemoriaVetorial,
     ArquivoAnexo,
     Session,
@@ -26,6 +29,8 @@ from database import (
     select,
 )
 from dependencies import pegar_professor_logado
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from schemas.schemas import Aluno, Alunoschema, EditaAlunoSchema, PesquisaAluno
@@ -59,6 +64,7 @@ class AtualizarDescricaoRequest(BaseModel):
 
 
 class SalvarPeiArquivoRequest(BaseModel):
+    periodo_bimestre: Optional[int] = Field(default=None, ge=1, le=4)
     pei_id: Optional[str] = Field(default=None, max_length=64)
     arquivo_nome: str = Field(..., max_length=255)
     documento_docx_base64: str
@@ -158,6 +164,178 @@ def EditarPorId(
     return EditaAluno(EditaAlunoSchema(id=id_aluno), form, sessao, professor_logado.id_prof)
 
 
+@Student_router.get("/rotina/pendencias")
+def pendencias(response: Response, ano: int = Query(ge=2000, le=2100),
+               bimestre: int = Query(ge=1, le=4), sessao: Session = Depends(pegar_bd),
+               docente: professores = Depends(pegar_professor_logado)):
+    from services.disciplinas import normalizar_chave_disciplina
+    from services.selecao import bloqueados
+    response.headers["Cache-Control"] = "private, no-store"
+    uid = docente.id_prof
+    arquivados = bloqueados(sessao, uid, "alunos")
+    todos = _obter_alunos_permitidos_chat(sessao, docente)
+    permissoes = {}
+    itens = {}
+    for aluno in todos:
+        if aluno.id_aluno in arquivados:
+            continue
+        turma = aluno.id_turma
+        if turma not in permissoes or turma is None:
+            try:
+                _validar_acesso_escola_aluno(sessao, docente, aluno, exigir_pode_chat=True)
+                permissoes[turma] = True
+            except HTTPException as erro:
+                if erro.status_code not in (403, 404):
+                    raise
+                permissoes[turma] = False
+        if permissoes[turma]:
+            itens[aluno.id_aluno] = dict(id_aluno=aluno.id_aluno, concluidas=[], observadas=[], rascunhos=[])
+    ids = list(itens)
+    if not ids:
+        return []
+    inicio = datetime(ano, 1, 1, tzinfo=timezone.utc)
+    fim = inicio.replace(year=ano + 1)
+    peis = select(ArquivoAnexo.id_aluno, VersaoPei.disciplina).join(
+        VersaoPei, VersaoPei.arquivo_id == ArquivoAnexo.id_arquivo
+    ).where(ArquivoAnexo.id_aluno.in_(ids), ArquivoAnexo.id_conversa == "PEI",
+            ArquivoAnexo.criado_em >= inicio, ArquivoAnexo.criado_em < fim,
+            VersaoPei.bimestre == bimestre)
+    observacoes = select(Acompanhamento.aluno_id, Acompanhamento.disciplina).where(
+        Acompanhamento.aluno_id.in_(ids), Acompanhamento.docente_id == uid,
+        Acompanhamento.ano == ano, Acompanhamento.bimestre == bimestre)
+    rascunhos = select(RascunhoPei.id_aluno, RascunhoPei.disciplina).where(
+        RascunhoPei.id_aluno.in_(ids), RascunhoPei.id_prof == uid, RascunhoPei.bimestre == bimestre)
+    for campo, stmt in [("concluidas", peis), ("observadas", observacoes), ("rascunhos", rascunhos)]:
+        for aid, nome in sessao.execute(stmt.distinct()):
+            itens[aid][campo].append(normalizar_chave_disciplina(nome))
+    return list(itens.values())
+
+
+class PedidoFavorito(BaseModel):
+    id_aluno: int
+    conversa_id: str = Field(min_length=1, max_length=100)
+    texto: str = Field(min_length=1, max_length=64000)
+
+
+@Student_router.put("/rotina/favoritos")
+def favoritar(dados: PedidoFavorito, sessao: Session = Depends(pegar_bd),
+              docente: professores = Depends(pegar_professor_logado)):
+    aluno = sessao.get(alunos, dados.id_aluno)
+    if not aluno:
+        raise HTTPException(404, "Aluno não encontrado")
+    _validar_acesso_escola_aluno(sessao, docente, aluno, exigir_pode_chat=True)
+    mid = sessao.scalar(select(mensagens.id_mensagem).where(
+        mensagens.id_prof == docente.id_prof, mensagens.id_aluno == dados.id_aluno,
+        mensagens.id_conversa == dados.conversa_id, mensagens.role == "assistant",
+        mensagens.conteudo == dados.texto,
+    ).order_by(mensagens.id_mensagem.desc()).limit(1))
+    if mid is None:
+        raise HTTPException(404, "Resposta não encontrada")
+    chave = dict(mensagem_id=mid, docente_id=docente.id_prof)
+    if not sessao.get(FavoritoResposta, chave):
+        sessao.add(FavoritoResposta(**chave))
+        sessao.commit()
+    return {"id": mid}
+
+
+@Student_router.get("/rotina/favoritos")
+def favoritos(response: Response, sessao: Session = Depends(pegar_bd),
+              docente: professores = Depends(pegar_professor_logado)):
+    response.headers["Cache-Control"] = "private, no-store"
+    registros = sessao.scalars(select(mensagens).join(
+        FavoritoResposta, FavoritoResposta.mensagem_id == mensagens.id_mensagem,
+    ).where(FavoritoResposta.docente_id == docente.id_prof, mensagens.id_prof == docente.id_prof)
+        .order_by(FavoritoResposta.criado_em.desc())).all()
+    permitidos = set()
+    for aid in {m.id_aluno for m in registros}:
+        aluno = sessao.get(alunos, aid)
+        if aluno:
+            try:
+                _validar_acesso_escola_aluno(sessao, docente, aluno, exigir_pode_chat=True)
+                permitidos.add(aid)
+            except HTTPException as erro:
+                if erro.status_code not in (403, 404):
+                    raise
+    return [{"id": m.id_mensagem, "id_aluno": m.id_aluno, "conversa_id": m.id_conversa,
+             "texto": m.conteudo} for m in registros if m.id_aluno in permitidos]
+
+
+@Student_router.delete("/rotina/favoritos/{mid}", status_code=204)
+def desfavoritar(mid: int, sessao: Session = Depends(pegar_bd),
+                 docente: professores = Depends(pegar_professor_logado)):
+    sessao.execute(delete(FavoritoResposta).where(
+        FavoritoResposta.mensagem_id == mid, FavoritoResposta.docente_id == docente.id_prof))
+    sessao.commit()
+    return Response(status_code=204)
+
+
+class DadosRascunho(BaseModel):
+    versao: int = Field(ge=0)
+    conteudo: dict[str, Any]
+
+
+def _chave_rascunho(
+    id_aluno: int,
+    disciplina: str = Query(min_length=1, max_length=120),
+    bimestre: int = Query(ge=1, le=4),
+    sessao: Session = Depends(pegar_bd),
+    professor: professores = Depends(pegar_professor_logado),
+):
+    aluno = sessao.get(alunos, id_aluno)
+    if not aluno:
+        raise HTTPException(404, "Aluno não encontrado")
+    _validar_acesso_escola_aluno(sessao, professor, aluno, exigir_pode_chat=True)
+    if not disciplina.strip():
+        raise HTTPException(422, "Disciplina obrigatória")
+    return dict(id_aluno=id_aluno, id_prof=professor.id_prof,
+                disciplina=disciplina.strip().casefold(), bimestre=bimestre)
+
+
+@Student_router.get("/{id_aluno}/rascunho-pei")
+def ler_rascunho(response: Response, chave=Depends(_chave_rascunho), sessao: Session = Depends(pegar_bd)):
+    response.headers["Cache-Control"] = "private, no-store"
+    reg = sessao.get(RascunhoPei, chave)
+    if reg:
+        return {"conteudo": json.loads(reg.conteudo), "versao": reg.versao}
+    return None
+
+
+def _confirmar_rascunho(sessao):
+    try:
+        sessao.flush()
+        sessao.commit()
+    except (IntegrityError, StaleDataError) as exc:
+        sessao.rollback()
+        raise HTTPException(409, "Rascunho alterado em outra sessão") from exc
+
+
+@Student_router.put("/{id_aluno}/rascunho-pei")
+def gravar_rascunho(dados: DadosRascunho, chave=Depends(_chave_rascunho), sessao: Session = Depends(pegar_bd)):
+    texto = json.dumps(dados.conteudo, ensure_ascii=False)
+    if len(texto.encode()) > 128000:
+        raise HTTPException(413, "Rascunho muito grande")
+    reg = sessao.get(RascunhoPei, chave)
+    if dados.versao != (reg.versao if reg else 0):
+        raise HTTPException(409, "Rascunho alterado em outra sessão")
+    if not reg:
+        reg = RascunhoPei(**chave)
+        sessao.add(reg)
+    reg.conteudo = texto
+    _confirmar_rascunho(sessao)
+    return {"versao": reg.versao}
+
+
+@Student_router.delete("/{id_aluno}/rascunho-pei", status_code=204)
+def remover_rascunho(versao: int, chave=Depends(_chave_rascunho), sessao: Session = Depends(pegar_bd)):
+    reg = sessao.get(RascunhoPei, chave)
+    if reg:
+        if reg.versao != versao:
+            raise HTTPException(409, "Rascunho alterado em outra sessão")
+        sessao.delete(reg)
+        _confirmar_rascunho(sessao)
+    return Response(status_code=204)
+
+
 @Student_router.patch("/{id_aluno}/descricao")
 def AtualizarDescricaoAluno(
     id_aluno: int,
@@ -235,6 +413,11 @@ def SalvarPeiArquivoAluno(
         )
         if not meta:
             raise HTTPException(status_code=400, detail="Arquivo .docx do PEI inválido ou vazio.")
+
+        if payload.componente_curricular:
+            sessao.flush()
+            sessao.add(VersaoPei(arquivo_id=pei_id, disciplina=payload.componente_curricular,
+                                 bimestre=payload.periodo_bimestre))
 
     if payload.desc_aluno is not None and not aluno.desc_aluno:
         aluno.desc_aluno = payload.desc_aluno
@@ -325,9 +508,19 @@ def ListarPeiArquivosAluno(
     )
     validade_str = aluno.pei_valido_ate.strftime("%d/%m/%Y") if aluno.pei_valido_ate else "N/A"
     status_txt = f"Válido até {validade_str}" if pei_esta_valido(aluno) else "Expirado"
+    versoes = {v.arquivo_id: v for v in sessao.scalars(select(VersaoPei).where(
+        VersaoPei.arquivo_id.in_([r.id_arquivo for r in regs])
+    ))}
+    disciplinas = {
+        item["pei_id"]: item["disciplina"]
+        for item in listar_status_pei_disciplinas(sessao, id_aluno)
+        if item["pei_id"]
+    }
     return [
         {
             "pei_id": r.id_arquivo,
+            "disciplina": versoes[r.id_arquivo].disciplina if r.id_arquivo in versoes else disciplinas.get(r.id_arquivo),
+            "bimestre": versoes[r.id_arquivo].bimestre if r.id_arquivo in versoes else None,
             "data": r.criado_em.isoformat() if r.criado_em else "",
             "resumo": f"{r.nome_arquivo} ({status_txt})",
             "arquivo_nome": r.nome_arquivo,
