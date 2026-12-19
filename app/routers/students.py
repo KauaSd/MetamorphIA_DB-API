@@ -29,6 +29,7 @@ from database import (
     select,
 )
 from dependencies import pegar_professor_logado
+from sqlalchemy import func, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -193,7 +194,7 @@ def pendencias(response: Response, ano: int = Query(ge=2000, le=2100),
     ids = list(itens)
     if not ids:
         return []
-    inicio = datetime(ano, 1, 1, tzinfo=timezone.utc)
+    inicio = datetime(ano, 1, 1, 3, tzinfo=timezone.utc)  # Meia-noite de Brasília
     fim = inicio.replace(year=ano + 1)
     peis = select(ArquivoAnexo.id_aluno, VersaoPei.disciplina).join(
         VersaoPei, VersaoPei.arquivo_id == ArquivoAnexo.id_arquivo
@@ -204,7 +205,7 @@ def pendencias(response: Response, ano: int = Query(ge=2000, le=2100),
         Acompanhamento.aluno_id.in_(ids), Acompanhamento.docente_id == uid,
         Acompanhamento.ano == ano, Acompanhamento.bimestre == bimestre)
     rascunhos = select(RascunhoPei.id_aluno, RascunhoPei.disciplina).where(
-        RascunhoPei.id_aluno.in_(ids), RascunhoPei.id_prof == uid, RascunhoPei.bimestre == bimestre)
+        RascunhoPei.ano == ano, RascunhoPei.id_aluno.in_(ids), RascunhoPei.id_prof == uid, RascunhoPei.bimestre == bimestre)
     for campo, stmt in [("concluidas", peis), ("observadas", observacoes), ("rascunhos", rascunhos)]:
         for aid, nome in sessao.execute(stmt.distinct()):
             itens[aid][campo].append(normalizar_chave_disciplina(nome))
@@ -276,6 +277,7 @@ class DadosRascunho(BaseModel):
 
 def _chave_rascunho(
     id_aluno: int,
+    ano: int | None = Query(default=None, ge=2000, le=2100),
     disciplina: str = Query(min_length=1, max_length=120),
     bimestre: int = Query(ge=1, le=4),
     sessao: Session = Depends(pegar_bd),
@@ -287,7 +289,8 @@ def _chave_rascunho(
     _validar_acesso_escola_aluno(sessao, professor, aluno, exigir_pode_chat=True)
     if not disciplina.strip():
         raise HTTPException(422, "Disciplina obrigatória")
-    return dict(id_aluno=id_aluno, id_prof=professor.id_prof,
+    return dict(ano=ano or datetime.now(timezone(timedelta(hours=-3))).year,
+                id_aluno=id_aluno, id_prof=professor.id_prof,
                 disciplina=disciplina.strip().casefold(), bimestre=bimestre)
 
 
@@ -1282,6 +1285,7 @@ def BuscarVetoresAluno(
                     "disciplina": reg.disciplina,
                     "pei_id": reg.pei_id,
                     "texto": reg.texto_chunk,
+                    "registrado_em": reg.criado_em.isoformat() if reg.criado_em else None,
                     "similaridade": round(sim, 4),
                 }
             )
@@ -1314,6 +1318,7 @@ def BuscarVetoresAluno(
                     "disciplina": reg.disciplina,
                     "pei_id": reg.pei_id,
                     "texto": reg.texto_chunk,
+                    "registrado_em": reg.criado_em.isoformat() if reg.criado_em else None,
                     "similaridade": round(float(sim), 4),
                 }
             )
@@ -1400,7 +1405,23 @@ def ListarAlunos(
             )
     elif id_turma is not None:
         stmt = stmt.where(alunos.id_turma == id_turma)
-    return sessao.execute(stmt).scalars().all()
+    # Restringe o cálculo às ações do próprio docente e aos alunos da consulta.
+    uid = professor_logado.id_prof
+    ids = stmt.with_only_columns(alunos.id_aluno)
+    eventos = union_all(
+        select(mensagens.id_aluno.label("aluno"), mensagens.data_mensagem.label("em"))
+        .where(mensagens.id_prof == uid, mensagens.id_aluno.in_(ids)),
+        select(Acompanhamento.aluno_id, Acompanhamento.criado_em)
+        .where(Acompanhamento.docente_id == uid, Acompanhamento.aluno_id.in_(ids)),
+        select(ArquivoAnexo.id_aluno, ArquivoAnexo.criado_em)
+        .where(ArquivoAnexo.id_prof == uid, ArquivoAnexo.id_conversa == "PEI",
+               ArquivoAnexo.id_aluno.in_(ids)),
+    ).subquery()
+    recentes = select(eventos.c.aluno, func.max(eventos.c.em).label("ultima")).group_by(eventos.c.aluno).subquery()
+    resultado = sessao.execute(stmt.add_columns(recentes.c.ultima).outerjoin(
+        recentes, recentes.c.aluno == alunos.id_aluno))
+    return [Alunoschema.model_validate(aluno).model_copy(update={"ultima_atividade": ultima})
+            for aluno, ultima in resultado]
 
 
 class RegistroBimestre(BaseModel):

@@ -97,6 +97,7 @@ class Aluno(BaseModel):
 
 
 class Alunoschema(BaseModel):
+    ultima_atividade: Optional[datetime] = None
     id_aluno: int
     nome_aluno: str
     neurodiv_aluno: str

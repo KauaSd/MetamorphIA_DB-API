@@ -393,6 +393,7 @@ class FavoritoResposta(base):
 
 class RascunhoPei(base):
     __tablename__ = "rascunho_pei"
+    ano = Column(Integer, primary_key=True)
     id_aluno = Column(Integer, ForeignKey("aluno.id_aluno", ondelete="CASCADE"), primary_key=True)
     id_prof = Column(Integer, ForeignKey("usuario.id_usuario", ondelete="CASCADE"), primary_key=True)
     disciplina = Column(String(120), primary_key=True)
@@ -608,6 +609,34 @@ def _garantir_indice_hnsw_pgvector(eng) -> None:
         print(f"[Aviso] Não foi possível criar índice HNSW pgvector: {exc}")
 
 
+def _migrar_rascunhos_anuais(eng) -> None:
+    """O formato anterior foi usado no ano letivo de 2026."""
+    from sqlalchemy import inspect, text
+
+    with eng.begin() as conn:
+        if eng.dialect.name == "postgresql":
+            conn.execute(text("SELECT pg_advisory_xact_lock(635072431)"))
+        insp = inspect(conn)
+        if "ano" in {c["name"] for c in insp.get_columns("rascunho_pei")}:
+            return
+        if eng.dialect.name == "postgresql":
+            pk = insp.get_pk_constraint("rascunho_pei")["name"]
+            nome = eng.dialect.identifier_preparer.quote(pk)
+            conn.execute(text("ALTER TABLE rascunho_pei ADD COLUMN ano INTEGER NOT NULL DEFAULT 2026"))
+            conn.execute(text(f"ALTER TABLE rascunho_pei DROP CONSTRAINT {nome}, "
+                              "ADD PRIMARY KEY (ano, id_aluno, id_prof, disciplina, bimestre)"))
+            conn.execute(text("ALTER TABLE rascunho_pei ALTER COLUMN ano DROP DEFAULT"))
+        else:
+            # SQLite exige reconstruir a tabela para alterar a chave primária.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            conn.exec_driver_sql("ALTER TABLE rascunho_pei RENAME TO rascunho_pei_legado")
+            RascunhoPei.__table__.create(conn)
+            campos = "id_aluno, id_prof, disciplina, bimestre, conteudo, versao"
+            conn.exec_driver_sql(f"INSERT INTO rascunho_pei (ano, {campos}) "
+                                 f"SELECT 2026, {campos} FROM rascunho_pei_legado")
+            conn.exec_driver_sql("DROP TABLE rascunho_pei_legado")
+
+
 def _inicializar_banco_com_fallback() -> None:
     """Garante que o banco esteja acessível e com as tabelas criadas (fallback local apenas fora de produção)."""
     global engine
@@ -615,6 +644,7 @@ def _inicializar_banco_com_fallback() -> None:
         _garantir_extensao_e_indices_pgvector(engine)
         _remover_tabelas_2fa_obsoletas(engine)
         base.metadata.create_all(bind=engine)
+        _migrar_rascunhos_anuais(engine)
         _garantir_colunas_novas(engine)
         _garantir_indice_hnsw_pgvector(engine)
     except Exception as exc:
@@ -629,6 +659,7 @@ def _inicializar_banco_com_fallback() -> None:
                 connect_args={"check_same_thread": False},
             )
             base.metadata.create_all(bind=engine)
+            _migrar_rascunhos_anuais(engine)
             _garantir_colunas_novas(engine)
 
 

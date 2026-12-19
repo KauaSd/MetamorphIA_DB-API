@@ -844,7 +844,7 @@ def _persistir_pei_e_perfil_gateway(
     """Salva o .docx do PEI no Supabase Storage e atualiza perfil_ia + validade de 60 dias no banco."""
     pei_id = (resposta_ia.get("pei_id") or str(uuid.uuid4())).strip()
     docx_b64 = resposta_ia.get("documento_docx_base64")
-    arquivo_nome = resposta_ia.get("arquivo_nome") or f"PEI_aluno_{aluno_obj.id_aluno}_2026.docx"
+    arquivo_nome = resposta_ia.get("arquivo_nome") or f"PEI_aluno_{aluno_obj.id_aluno}_{datetime.now(timezone(timedelta(hours=-3))).year}.docx"
 
     if docx_b64 and not sessao.get(ArquivoAnexo, pei_id):
         salvar_arquivo_anexo(
