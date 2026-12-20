@@ -38,6 +38,27 @@ _engine_kwargs = (
 )
 engine = create_engine(settings.BD_ACCESS, hide_parameters=True, **_engine_kwargs)
 
+
+def _monitorar_consultas(engine):
+    import logging
+    import time
+    from sqlalchemy import event
+
+    logger = logging.getLogger(__name__)
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def iniciar(conn, cursor, statement, parameters, context, executemany):
+        context._inicio_consulta = time.monotonic()
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def medir(conn, cursor, statement, parameters, context, executemany):
+        ms = (time.monotonic() - context._inicio_consulta) * 1000
+        if ms >= 500:
+            logger.warning("Consulta lenta tempo_ms=%.1f", ms)
+
+
+_monitorar_consultas(engine)
+
 base = declarative_base()
 
 # Tabela associativa mantida por retrocompatibilidade
